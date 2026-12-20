@@ -46,6 +46,7 @@ pub use encode::{
 pub use error::{GoogleError, MalformedCorrelationKind};
 pub use parse::{
     is_sse_response, parse_generate_content_body, parse_generate_content_stream, ParseContext,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
 };
 pub use provider::GoogleGeminiProvider;
 pub use replay::{

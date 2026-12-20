@@ -15,8 +15,15 @@ use oms_contracts::{
     PROVIDER_ATTACHMENT_VERSION,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::mpsc;
+
+/// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
+pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard upper bound on a single SSE line or accumulated SSE frame payload (4 MiB).
+pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Gemini response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,12 +49,13 @@ pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool 
             }
         }
     }
-    let trimmed = std::str::from_utf8(body).unwrap_or("").trim_start();
-    !trimmed.starts_with('{')
-        && !trimmed.starts_with('[')
-        && (trimmed.starts_with("data:")
-            || trimmed.starts_with("event:")
-            || trimmed.starts_with(':'))
+    let rest = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |pos| &body[pos..]);
+    !rest.starts_with(b"{")
+        && !rest.starts_with(b"[")
+        && (rest.starts_with(b"data:") || rest.starts_with(b"event:") || rest.starts_with(b":"))
 }
 
 /// Tracks whether a Gemini `functionCall` omitted `"id"` (positional API version) or
@@ -102,24 +110,41 @@ pub async fn parse_generate_content_stream(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
+    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(GoogleError::MalformedResponse(format!(
+            "Google Gemini SSE body length {} exceeds maximum allowed {} bytes",
+            sse_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
+
     let text = std::str::from_utf8(sse_bytes)
         .map_err(|e| GoogleError::MalformedResponse(format!("SSE body is not valid UTF-8: {e}")))?;
 
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut acc = StreamAccumulator::default();
-    let mut current_data_lines: Vec<String> = Vec::new();
+    let mut current_data_lines: Vec<&str> = Vec::new();
+    let mut current_frame_bytes: usize = 0;
 
-    for line in normalized.split('\n') {
+    for line in text.lines().flat_map(|segment| segment.split('\r')) {
+        if line.len() > MAX_SSE_LINE_BYTES {
+            return Err(GoogleError::MalformedResponse(format!(
+                "Google Gemini SSE line length {} exceeds maximum allowed {} bytes",
+                line.len(),
+                MAX_SSE_LINE_BYTES
+            )));
+        }
         if line.is_empty() {
             if !current_data_lines.is_empty() {
+                current_frame_bytes = 0;
                 let done = process_sse_data(
-                    std::mem::take(&mut current_data_lines),
+                    &current_data_lines,
                     &mut acc,
                     ctx,
                     id_alloc,
                     event_tx,
                 )
                 .await?;
+                current_data_lines.clear();
                 if done {
                     break;
                 }
@@ -130,19 +155,23 @@ pub async fn parse_generate_content_stream(
             continue;
         }
         if let Some(rest) = line.strip_prefix("data:") {
-            current_data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            let added = data
+                .len()
+                .saturating_add(usize::from(!current_data_lines.is_empty()));
+            current_frame_bytes = current_frame_bytes.saturating_add(added);
+            if current_frame_bytes > MAX_SSE_LINE_BYTES {
+                return Err(GoogleError::MalformedResponse(format!(
+                    "Google Gemini SSE frame data length {} exceeds maximum allowed {} bytes",
+                    current_frame_bytes, MAX_SSE_LINE_BYTES
+                )));
+            }
+            current_data_lines.push(data);
         }
     }
 
     if !current_data_lines.is_empty() {
-        let _ = process_sse_data(
-            std::mem::take(&mut current_data_lines),
-            &mut acc,
-            ctx,
-            id_alloc,
-            event_tx,
-        )
-        .await?;
+        let _ = process_sse_data(&current_data_lines, &mut acc, ctx, id_alloc, event_tx).await?;
     }
 
     if !acc.seen_any_chunk {
@@ -155,13 +184,17 @@ pub async fn parse_generate_content_stream(
 }
 
 async fn process_sse_data(
-    data_lines: Vec<String>,
+    data_lines: &[&str],
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<bool, GoogleError> {
-    let raw = data_lines.join("\n");
+    let raw: Cow<'_, str> = if data_lines.len() == 1 {
+        Cow::Borrowed(data_lines[0])
+    } else {
+        Cow::Owned(data_lines.join("\n"))
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(false);
@@ -186,6 +219,13 @@ pub async fn parse_generate_content_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
+    if json_bytes.len() > MAX_SSE_BODY_BYTES {
+        return Err(GoogleError::MalformedResponse(format!(
+            "Google Gemini JSON body length {} exceeds maximum allowed {} bytes",
+            json_bytes.len(),
+            MAX_SSE_BODY_BYTES
+        )));
+    }
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|e| {
         GoogleError::MalformedResponse(format!("invalid Gemini JSON response body: {e}"))
     })?;
@@ -908,14 +948,14 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let code = val
         .get("status")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
+        .map(crate::error::scrub_credentials)
         .or_else(|| val.get("code").and_then(Value::as_i64).map(|n| n.to_string()));
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_msg)
-        .to_owned();
+        .map(crate::error::scrub_credentials)
+        .unwrap_or_else(|| default_msg.to_owned());
     (code, message)
 }
 

@@ -15,11 +15,12 @@ use oms_contracts::{
     ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_google::{
-    encode_generate_content_request_with_options, encode_tool_outcome, AtomicEpochProvider,
-    EncodeOptions, EpochSnapshot, FixedClock, GoogleAuthMode, GoogleError, GoogleGeminiConfig,
-    GoogleGeminiProvider, GoogleThinkingConfig, GoogleThinkingLevel, InMemoryReplayPayloadStore,
-    MalformedCorrelationKind, ReplayPayloadStore, DEFAULT_GOOGLE_API_BASE_URL,
-    GOOGLE_GEMINI_API_FAMILY, PROVIDER_MODULE_ID,
+    encode_generate_content_request_with_options, encode_tool_outcome,
+    parse_generate_content_stream, AtomicEpochProvider, EncodeOptions, EpochSnapshot, FixedClock,
+    GoogleAuthMode, GoogleError, GoogleGeminiConfig, GoogleGeminiProvider, GoogleThinkingConfig,
+    GoogleThinkingLevel, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
+    MalformedCorrelationKind, ParseContext, ReplayPayloadStore, DEFAULT_GOOGLE_API_BASE_URL,
+    GOOGLE_GEMINI_API_FAMILY, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, PROVIDER_MODULE_ID,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::{json, Value};
@@ -1131,4 +1132,146 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
             ..
         } if c == "UNAVAILABLE"
     ));
+}
+
+// ============================================================================
+// TEST 7 (M4): HTTP Error-Body Credential Scrubbing & Bounded Lazy SSE Parsing
+// ============================================================================
+
+#[tokio::test]
+async fn test_7_m4_error_body_scrubbing_and_sse_line_body_bounds() {
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+
+    let endpoint = format!(
+        "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+
+    // 7A: JSON HTTP 400/401 echoing `AIza...`, `Bearer ...`, and `?key=...`
+    let http_401_json = Ok(HttpBrokerResponse {
+        status: 401,
+        headers: BTreeMap::new(),
+        body: br#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"API key not valid: AIzaSyD_FakeSecretKey987654321. Request URL https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=raw_query_secret_55&alt=sse with Bearer ya29.oauth_secret_token_99."}}"#
+            .to_vec(),
+        final_url: endpoint.clone(),
+        redirect_count: 0,
+    });
+
+    // 7B: Raw HTTP 500 leaking `x-goog-api-key: ...` and `AIza...`
+    let http_500_raw = Ok(HttpBrokerResponse {
+        status: 500,
+        headers: BTreeMap::new(),
+        body: b"Gateway failure for x-goog-api-key: AIzaSyAnotherLeak12345 and Bearer oauth_raw_888"
+            .to_vec(),
+        final_url: endpoint,
+        redirect_count: 0,
+    });
+
+    let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_500_raw]));
+    let provider = GoogleGeminiProvider::new(default_config(), broker).unwrap();
+
+    let (tx1, _rx1) = mpsc::channel(8);
+    let err1 = provider
+        .stream_turn_typed(plan.clone(), tx1)
+        .await
+        .expect_err("HTTP 401 must fail");
+    match err1 {
+        GoogleError::HttpStatus {
+            status,
+            provider_code,
+            body_excerpt,
+        } => {
+            assert_eq!(status, 401);
+            assert_eq!(provider_code.as_deref(), Some("UNAUTHENTICATED"));
+            assert!(!body_excerpt.contains("AIzaSyD_FakeSecretKey987654321"));
+            assert!(!body_excerpt.contains("raw_query_secret_55"));
+            assert!(!body_excerpt.contains("ya29.oauth_secret_token_99"));
+            assert!(body_excerpt.contains("API key not valid: [REDACTED]."));
+            assert!(body_excerpt.contains("?key=[REDACTED]&alt=sse"));
+            assert!(body_excerpt.contains("Bearer [REDACTED]."));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let (tx2, _rx2) = mpsc::channel(8);
+    let err2 = provider
+        .stream_turn_typed(plan, tx2)
+        .await
+        .expect_err("HTTP 500 must fail");
+    match err2 {
+        GoogleError::HttpStatus {
+            status,
+            body_excerpt,
+            ..
+        } => {
+            assert_eq!(status, 500);
+            assert!(!body_excerpt.contains("AIzaSyAnotherLeak12345"));
+            assert!(!body_excerpt.contains("oauth_raw_888"));
+            assert!(body_excerpt.contains("x-goog-api-key: [REDACTED]"));
+            assert!(body_excerpt.contains("Bearer [REDACTED]"));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    // 7C: Oversize SSE line (> MAX_SSE_LINE_BYTES) and oversize SSE body (> MAX_SSE_BODY_BYTES)
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"google-bounds"),
+        compatibility_key: default_config().compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    let mut oversize_line = String::with_capacity(MAX_SSE_LINE_BYTES + 32);
+    oversize_line.push_str("data: ");
+    oversize_line.extend(std::iter::repeat_n('g', MAX_SSE_LINE_BYTES + 1));
+    oversize_line.push_str("\n\n");
+    let (tx3, _rx3) = mpsc::channel(8);
+    let err_line =
+        parse_generate_content_stream(oversize_line.as_bytes(), &ctx, &alloc, None, &tx3)
+            .await
+            .expect_err("oversize Gemini SSE line must be rejected");
+    assert!(matches!(
+        err_line,
+        GoogleError::MalformedResponse(ref m) if m.contains("line length")
+    ));
+
+    let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
+    let (tx4, _rx4) = mpsc::channel(8);
+    let err_body = parse_generate_content_stream(&oversize_body, &ctx, &alloc, None, &tx4)
+        .await
+        .expect_err("oversize Gemini SSE body must be rejected");
+    assert!(matches!(
+        err_body,
+        GoogleError::MalformedResponse(ref m) if m.contains("body length")
+    ));
+
+    // 7D: Mixed CRLF/LF/CR SSE stream parses cleanly without `.replace()` allocations.
+    let mixed_eol_sse = concat!(
+        "data: {\"responseId\":\"gem_eol\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello \"}]}}]}\r\n\r\n",
+        "data: {\"responseId\":\"gem_eol\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini\"}]},\"finishReason\":\"STOP\"}]}\r\r"
+    );
+    let (tx5, _rx5) = mpsc::channel(16);
+    let res = parse_generate_content_stream(mixed_eol_sse.as_bytes(), &ctx, &alloc, None, &tx5)
+        .await
+        .expect("mixed EOL Gemini SSE must succeed");
+    assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        res.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Hello Gemini".to_owned(),
+        }]
+    );
 }
