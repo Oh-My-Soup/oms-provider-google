@@ -819,12 +819,10 @@ fn determine_finish_reason(
         return ProviderFinishReason::ToolCalls;
     }
     match finish_reason {
+        Some("STOP") | None => ProviderFinishReason::Stop,
         Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        Some(reason) if is_malformed_finish_reason(reason) => ProviderFinishReason::Error,
-        Some(reason) if is_safety_or_refusal_finish_reason(reason) => {
-            ProviderFinishReason::ContentFilter
-        }
-        _ => ProviderFinishReason::Stop,
+        // Every other reason, such as `OTHER` or `LANGUAGE`, means that the reply was broken off.
+        Some(_) => ProviderFinishReason::Error,
     }
 }
 
