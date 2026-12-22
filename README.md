@@ -19,6 +19,8 @@ Set one key or token. The first one set wins, in this order.
 | `GOOGLE_OAUTH_ACCESS_TOKEN` | OAuth bearer token |
 | `GEMINI_API_BASE_URL` or `GOOGLE_GEMINI_BASE_URL` | Optional. Replaces `https://generativelanguage.googleapis.com/v1beta` |
 
+Thought signatures are sent back only to the same endpoint, account and model family. After a switch to another model, older signatures are left out.
+
 ## Permissions
 
 - Network: `https://generativelanguage.googleapis.com`

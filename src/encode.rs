@@ -18,7 +18,8 @@ use oms_contracts::{
     ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
 use oms_provider_support::{
-    collect_contributions, plain_text, projection_digest, scrub_error_label,
+    plain_text, projection_digest, resolve_request_contributions, scrub_error_label,
+    turn_local_position, wire_call_ids::native_call_id,
 };
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
@@ -102,7 +103,7 @@ pub fn compute_projection_digest(
     projection_digest::compute_projection_digest(
         plan,
         covered_entries,
-        &config.compatibility_key(),
+        &config.compatibility_key_for_model(effective_model(config, plan)),
         [
             ("model", json!(effective_model(config, plan))),
             (
@@ -268,7 +269,7 @@ pub fn encode_generate_content_request_with_options(
 
     let model = effective_model(config, plan);
     let endpoint_url = config.endpoint_url_for_model(model);
-    let compat_key = config.compatibility_key();
+    let compat_key = config.compatibility_key_for_model(model);
     let covered_entries: Vec<u64> = plan
         .messages
         .iter()
@@ -289,7 +290,10 @@ pub fn encode_generate_content_request_with_options(
                 if spec.execution_owner == ExecutionOwner::Host {
                     call_meta_by_logical.insert(
                         spec.logical_call_id,
-                        (spec.tool_name.clone(), spec.provider_call_id.clone()),
+                        (
+                            spec.tool_name.clone(),
+                            native_call_id(spec.provider_call_id.as_ref()).cloned(),
+                        ),
                     );
                 }
             }
@@ -303,12 +307,12 @@ pub fn encode_generate_content_request_with_options(
             embedded_injection_ids.insert(receipt.injection_id.as_str());
         }
     }
-    let (system_contributions, developer_contributions) = collect_contributions(
+    let contributions = resolve_request_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
-        false,
-    );
+        None,
+    )?;
 
     // 4. Assemble `systemInstruction` from config override, leading System messages,
     //    and SystemInstructions frozen contributions.
@@ -335,7 +339,7 @@ pub fn encode_generate_content_request_with_options(
         msg_start_idx += 1;
     }
 
-    for contrib in system_contributions {
+    for contrib in contributions.system {
         if !contrib.trim().is_empty() {
             system_parts.push(json!({ "text": contrib }));
         }
@@ -344,19 +348,18 @@ pub fn encode_generate_content_request_with_options(
     // 5. Encode `contents` (`user` and `model` turns).
     let mut contents: Vec<Value> = Vec::new();
 
-    for contrib in developer_contributions {
-        if !contrib.trim().is_empty() {
-            contents.push(json!({
-                "role": "user",
-                "parts": [{ "text": contrib }],
-            }));
-        }
-    }
+    contents.extend(contributions.prefix.iter().map(|text| user_text(text)));
 
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>, String)> = Vec::new();
     let mut idx = msg_start_idx;
 
+    // Recall for the current run follows the older history, so that the history stays the same.
+    let turn_local_idx = turn_local_position(&plan.messages);
+
     while let Some(msg) = plan.messages.get(idx) {
+        if idx == turn_local_idx {
+            contents.extend(contributions.turn_local.iter().map(|text| user_text(text)));
+        }
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 let mut parts: Vec<Value> = Vec::new();
@@ -474,6 +477,10 @@ pub fn encode_generate_content_request_with_options(
         }
     }
 
+    if turn_local_idx >= plan.messages.len() {
+        contents.extend(contributions.turn_local.iter().map(|text| user_text(text)));
+    }
+
     // 6. Assemble top-level Gemini GenerateContent request body.
     let mut body = Map::new();
     body.insert("contents".to_owned(), Value::Array(contents));
@@ -518,81 +525,28 @@ pub fn encode_generate_content_request_with_options(
     })
 }
 
-#[expect(
-    clippy::match_same_arms,
-    reason = "the reasoning arm records that unsigned thoughts are never sent as plain text"
-)]
+fn user_text(text: &str) -> Value {
+    json!({ "role": "user", "parts": [{ "text": text }] })
+}
+
+/// Parts of a model turn in the order in which the model wrote them.
+///
+/// The position in a signed record counts the parts that are sent back: all signed parts, and
+/// text and calls without a signature. The other parts come from the history.
 fn encode_model_parts(
     msg: &CanonicalMessage,
     signed_records: &[GoogleSignedPartRecord],
 ) -> Result<Vec<Value>, GoogleError> {
+    let mut signed: Vec<&GoogleSignedPartRecord> = signed_records.iter().collect();
+    signed.sort_by_key(|record| record.part_index);
+    let mut signed = signed.into_iter().peekable();
+
     let mut parts: Vec<Value> = Vec::new();
-
-    // Partition signed records by part kind while preserving their exact part_index order.
-    let mut thought_records: Vec<&GoogleSignedPartRecord> = signed_records
-        .iter()
-        .filter(|record| record.kind == GoogleSignedPartKind::Thought)
-        .collect();
-    thought_records.sort_by_key(|record| record.part_index);
-
-    let mut text_sigs: Vec<&GoogleSignedPartRecord> = signed_records
-        .iter()
-        .filter(|record| record.kind == GoogleSignedPartKind::Text)
-        .collect();
-    text_sigs.sort_by_key(|record| record.part_index);
-    let mut text_sig_cursor = 0usize;
-
-    let fc_records: Vec<&GoogleSignedPartRecord> = signed_records
-        .iter()
-        .filter(|record| record.kind == GoogleSignedPartKind::FunctionCall)
-        .collect();
-    let mut used_fc_records: HashSet<usize> = HashSet::new();
-
-    // Emit compatible signed `thought` parts verbatim (including empty-text thoughtSignature parts!).
-    for rec in &thought_records {
-        let mut obj = Map::new();
-        obj.insert("thought".to_owned(), Value::Bool(true));
-        obj.insert(
-            "text".to_owned(),
-            Value::String(rec.text.clone().unwrap_or_default()),
-        );
-        obj.insert(
-            "thoughtSignature".to_owned(),
-            Value::String(rec.thought_signature.clone()),
-        );
-        parts.push(Value::Object(obj));
-    }
-
     for block in &msg.content {
-        match block {
-            ContentBlock::Text { text } if !text.is_empty() => {
-                let mut obj = Map::new();
-                obj.insert("text".to_owned(), Value::String(text.clone()));
-                if let Some(rec) = text_sigs.get(text_sig_cursor) {
-                    if rec.text.as_deref().is_none_or(|signed| !signed.is_empty()) {
-                        obj.insert(
-                            "thoughtSignature".to_owned(),
-                            Value::String(rec.thought_signature.clone()),
-                        );
-                        text_sig_cursor += 1;
-                    }
-                }
-                parts.push(Value::Object(obj));
-            }
-            ContentBlock::Text { .. }
-            | ContentBlock::ImageRef { .. }
-            | ContentBlock::ToolResult(_) => {}
-            ContentBlock::Reasoning { .. } => {
-                // Compatible signed thought parts are emitted verbatim from the verified
-                // SignedBlock ReplayAttachment above. Foreign or unsigned reasoning is never
-                // forged into a Gemini thoughtSignature or downgraded to plaintext!
-            }
-            ContentBlock::ToolCall(spec) => {
-                if spec.execution_owner == ExecutionOwner::Host {
-                    let fc_part =
-                        encode_function_call_part(spec, &fc_records, &mut used_fc_records)?;
-                    parts.push(fc_part);
-                }
+        let mut part = match block {
+            ContentBlock::Text { text } if !text.is_empty() => json!({ "text": text }),
+            ContentBlock::ToolCall(spec) if spec.execution_owner == ExecutionOwner::Host => {
+                encode_function_call_part(spec)?
             }
             ContentBlock::ArtifactRef {
                 blob_ref,
@@ -600,35 +554,76 @@ fn encode_model_parts(
                 label,
             } => {
                 let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                parts.push(json!({
-                    "text": format!("[artifact: {display} ({media_type})]"),
-                }));
+                json!({ "text": format!("[artifact: {display} ({media_type})]") })
             }
             ContentBlock::Redacted { reason, .. } => {
-                parts.push(json!({
-                    "text": format!("[redacted: {reason}]"),
-                }));
+                json!({ "text": format!("[redacted: {reason}]") })
+            }
+            // Signed thoughts come from the verified attachment. Foreign or unsigned reasoning
+            // is never sent as a thought or as plain text.
+            ContentBlock::Reasoning { .. }
+            | ContentBlock::Text { .. }
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::ImageRef { .. }
+            | ContentBlock::ToolResult(_) => continue,
+        };
+
+        while let Some(record) =
+            signed.next_if(|record| record.part_index <= parts.len() && is_whole_part(record))
+        {
+            parts.push(signed_part(record));
+        }
+        if let Some(record) = signed.next_if(|record| record.part_index == parts.len()) {
+            if signs_block(record, block) {
+                if let Some(fields) = part.as_object_mut() {
+                    fields.insert(
+                        "thoughtSignature".to_owned(),
+                        Value::String(record.thought_signature.clone()),
+                    );
+                }
             }
         }
+        parts.push(part);
     }
-
-    // Preserve any trailing signature-only empty text parts verbatim.
-    while let Some(rec) = text_sigs.get(text_sig_cursor) {
-        text_sig_cursor += 1;
-        parts.push(json!({
-            "text": rec.text.as_deref().unwrap_or(""),
-            "thoughtSignature": rec.thought_signature,
-        }));
-    }
-
+    parts.extend(
+        signed
+            .filter(|record| is_whole_part(record))
+            .map(signed_part),
+    );
     Ok(parts)
 }
 
-fn encode_function_call_part(
-    spec: &ToolCallSpec,
-    fc_records: &[&GoogleSignedPartRecord],
-    used_fc_records: &mut HashSet<usize>,
-) -> Result<Value, GoogleError> {
+/// Whether the record holds all of its part, so that the history has no block for it.
+fn is_whole_part(record: &GoogleSignedPartRecord) -> bool {
+    match record.kind {
+        GoogleSignedPartKind::Thought => true,
+        GoogleSignedPartKind::Text => record.text.as_deref().is_none_or(str::is_empty),
+        GoogleSignedPartKind::FunctionCall => false,
+    }
+}
+
+fn signed_part(record: &GoogleSignedPartRecord) -> Value {
+    let text = record.text.as_deref().unwrap_or_default();
+    let signature = &record.thought_signature;
+    if record.kind == GoogleSignedPartKind::Thought {
+        json!({ "thought": true, "text": text, "thoughtSignature": signature })
+    } else {
+        json!({ "text": text, "thoughtSignature": signature })
+    }
+}
+
+/// Whether the signature in `record` was made for `block`.
+fn signs_block(record: &GoogleSignedPartRecord, block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Text { text } => {
+            record.kind == GoogleSignedPartKind::Text && record.text.as_deref() == Some(text)
+        }
+        ContentBlock::ToolCall(_) => record.kind == GoogleSignedPartKind::FunctionCall,
+        _ => false,
+    }
+}
+
+fn encode_function_call_part(spec: &ToolCallSpec) -> Result<Value, GoogleError> {
     if spec.tool_name.trim().is_empty() {
         return Err(GoogleError::MalformedNativeCorrelation {
             kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
@@ -647,54 +642,14 @@ fn encode_function_call_part(
     let mut fc = Map::new();
     fc.insert("name".to_owned(), Value::String(spec.tool_name.clone()));
     fc.insert("args".to_owned(), spec.arguments_json.clone());
-    if let Some(ref native_id) = spec.provider_call_id {
+    if let Some(native_id) = native_call_id(spec.provider_call_id.as_ref()) {
         let trimmed = native_id.as_str().trim();
         if !trimmed.is_empty() {
             fc.insert("id".to_owned(), Value::String(trimmed.to_owned()));
         }
     }
 
-    let mut part = Map::new();
-    part.insert("functionCall".to_owned(), Value::Object(fc));
-
-    // Attach verbatim `thoughtSignature` if a compatible SignedBlock record matches this call!
-    let matched_sig = find_matching_fc_signature(spec, fc_records, used_fc_records);
-    if let Some(sig) = matched_sig {
-        part.insert("thoughtSignature".to_owned(), Value::String(sig));
-    }
-
-    Ok(Value::Object(part))
-}
-
-fn find_matching_fc_signature(
-    spec: &ToolCallSpec,
-    fc_records: &[&GoogleSignedPartRecord],
-    used: &mut HashSet<usize>,
-) -> Option<String> {
-    // 1. Exact LogicalCallId match.
-    for (i, rec) in fc_records.iter().enumerate() {
-        if !used.contains(&i) && rec.logical_call_id == Some(spec.logical_call_id) {
-            used.insert(i);
-            return Some(rec.thought_signature.clone());
-        }
-    }
-    // 2. Exact explicit ProviderCallId match.
-    if let Some(ref native_id) = spec.provider_call_id {
-        for (i, rec) in fc_records.iter().enumerate() {
-            if !used.contains(&i) && rec.provider_call_id.as_deref() == Some(native_id.as_str()) {
-                used.insert(i);
-                return Some(rec.thought_signature.clone());
-            }
-        }
-    }
-    // 3. Tool name positional match.
-    for (i, rec) in fc_records.iter().enumerate() {
-        if !used.contains(&i) && rec.tool_name.as_deref() == Some(spec.tool_name.as_str()) {
-            used.insert(i);
-            return Some(rec.thought_signature.clone());
-        }
-    }
-    None
+    Ok(json!({ "functionCall": fc }))
 }
 
 fn build_generation_config(config: &GoogleGeminiConfig) -> Option<Value> {
@@ -735,13 +690,6 @@ fn resolve_replay_attachments(
     let mut correlations_by_logical: HashMap<LogicalCallId, GoogleCallCorrelation> = HashMap::new();
     let mut stripped_foreign_attachments = 0usize;
 
-    let entry_to_index: HashMap<u64, usize> = plan
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| (message.entry_id, index))
-        .collect();
-
     for att in &plan.replay_attachments {
         if att.owner.as_str() != PROVIDER_MODULE_ID || &att.compatibility_key != compat_key {
             stripped_foreign_attachments += 1;
@@ -766,12 +714,9 @@ fn resolve_replay_attachments(
                 if payload.parts.is_empty() {
                     continue;
                 }
-                if let Some(target_idx) = find_target_assistant_index(
-                    &plan.messages,
-                    &entry_to_index,
-                    &att.covered_entries,
-                    payload.turn_id,
-                ) {
+                if let Some(target_idx) =
+                    find_reply_index(&plan.messages, &att.covered_entries, payload.turn_id)
+                {
                     signed_parts_by_msg_idx
                         .entry(target_idx)
                         .or_default()
@@ -806,38 +751,35 @@ fn resolve_replay_attachments(
     })
 }
 
-fn find_target_assistant_index(
+/// Index of the reply that a payload came with.
+///
+/// `covered_entries` are the entries of the request, so the reply is never one of them. It has
+/// the turn ID of the request, or else directly follows the last covered entry.
+fn find_reply_index(
     messages: &[CanonicalMessage],
-    entry_to_index: &HashMap<u64, usize>,
     covered_entries: &[u64],
     turn_id: TurnId,
 ) -> Option<usize> {
-    for entry_id in covered_entries.iter().rev() {
-        if let Some(&idx) = entry_to_index.get(entry_id) {
-            if messages
-                .get(idx)
-                .is_some_and(|message| message.role == MessageRole::Assistant)
-            {
-                return Some(idx);
-            }
-        }
-    }
-    if let Some(idx) = messages
+    let same_turn = messages
         .iter()
-        .rposition(|message| message.role == MessageRole::Assistant && message.turn_id == turn_id)
-    {
-        return Some(idx);
+        .rposition(|msg| msg.role == MessageRole::Assistant && msg.turn_id == turn_id);
+    if same_turn.is_some() {
+        return same_turn;
     }
-    if let Some(last_covered) = covered_entries.last() {
-        if let Some(&idx) = entry_to_index.get(last_covered) {
-            if let Some(next_msg) = messages.get(idx + 1) {
-                if next_msg.role == MessageRole::Assistant {
-                    return Some(idx + 1);
-                }
-            }
-        }
-    }
-    None
+
+    let last_covered = *covered_entries.last()?;
+    let next_index = messages
+        .iter()
+        .position(|msg| msg.entry_id == last_covered)?
+        .checked_add(1)?;
+    // After a compaction the next message can be a later reply, which has another parent.
+    let is_reply = messages.get(next_index).is_some_and(|msg| {
+        msg.role == MessageRole::Assistant
+            && msg
+                .parent_entry_id
+                .is_none_or(|parent| parent == last_covered)
+    });
+    is_reply.then_some(next_index)
 }
 
 fn extract_host_call_order(
@@ -891,11 +833,11 @@ fn encode_ordered_function_responses(
         };
 
         // Explicit `id` is preserved ONLY when present (never fabricated for positional Gemini turns!).
-        let native_id = result
-            .provider_call_id
-            .as_ref()
-            .or_else(|| call_meta.and_then(|(_, id)| id.as_ref()))
-            .or_else(|| corr_meta.and_then(|corr| corr.provider_call_id.as_ref()))
+        let native_id = native_call_id(result.provider_call_id.as_ref())
+            .or_else(|| match call_meta {
+                Some((_, id)) => id.as_ref(),
+                None => corr_meta.and_then(|corr| corr.provider_call_id.as_ref()),
+            })
             .map(|id| id.as_str().trim().to_owned())
             .filter(|trimmed| !trimmed.is_empty());
 

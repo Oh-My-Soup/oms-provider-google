@@ -10,8 +10,8 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
+use oms_provider_support::scrub_error_label;
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
-use oms_provider_support::{SseBodyError, read_sse_body, scrub_error_label};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -23,6 +23,11 @@ use crate::{
         GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, store_verified_payload,
     },
 };
+
+mod stream;
+
+pub(crate) use stream::GenerateContentStreamParser;
+pub use stream::parse_generate_content_stream;
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Gemini response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,35 +80,11 @@ struct StreamAccumulator {
     seen_any_chunk: bool,
 }
 
-/// Parse a Gemini `streamGenerateContent?alt=sse` SSE stream, emitting canonical
-/// [`ProviderEvent`]s onto `event_tx`, capturing verbatim `thoughtSignature` and
-/// correlation metadata into `replay_store`, isolating safety/recitation blocks, and
-/// enforcing RFC-0001 B4 validation before emitting any `ToolCallProposed` or `Completed`.
-pub async fn parse_generate_content_stream(
-    sse_bytes: &[u8],
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<ProviderTurnResult, GoogleError> {
-    let sse_error =
-        |error: SseBodyError| GoogleError::MalformedResponse(error.describe("Google Gemini"));
-    let mut acc = StreamAccumulator::default();
-
-    for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
-        let frame = frame.map_err(sse_error)?;
-        if process_sse_data(&frame.data, &mut acc, ctx, id_alloc, event_tx).await? {
-            break;
-        }
+impl StreamAccumulator {
+    /// Whether the last chunk of a reply has arrived.
+    const fn has_end_marker(&self) -> bool {
+        self.finish_reason.is_some() || self.prompt_block_reason.is_some()
     }
-
-    if !acc.seen_any_chunk {
-        return Err(GoogleError::MalformedResponse(
-            "Google Gemini SSE stream contained zero response chunks".to_owned(),
-        ));
-    }
-
-    finalize_turn(acc, ctx, replay_store, event_tx).await
 }
 
 async fn process_sse_data(
@@ -498,7 +479,14 @@ async fn finalize_turn(
     let mut correlations: Vec<GoogleCallCorrelation> = Vec::new();
     let mut has_host_tool_calls = false;
 
-    for (part_index, part) in acc.parts.into_iter().enumerate() {
+    let mut part_index = 0usize;
+    for part in acc.parts {
+        let is_sent_back = match &part {
+            PartState::Thought {
+                thought_signature, ..
+            } => thought_signature.is_some(),
+            PartState::Text { .. } | PartState::FunctionCall { .. } => true,
+        };
         match part {
             PartState::Thought {
                 text,
@@ -601,6 +589,7 @@ async fn finalize_turn(
                 tool_calls.push(spec);
             }
         }
+        part_index += usize::from(is_sent_back);
     }
 
     // Batch passed B4 validation cleanly: emit ToolCallProposed in canonical order.

@@ -31,7 +31,7 @@ pub const DEFAULT_COMPAT_CLASS: &str = "google-gemini-v1";
 /// Default request/response encoding revision for [`ReplayCompatibilityKey`].
 pub const DEFAULT_ENCODING_REV: &str = "gemini-v1";
 
-/// Default per-request HTTP timeout in milliseconds.
+/// Default for [`GoogleGeminiConfig::timeout_ms`].
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Brokered authentication header convention for Google Gemini endpoints.
@@ -143,7 +143,7 @@ pub struct GoogleGeminiConfig {
     /// Brokered credential header mode (`x-goog-api-key` vs `authorization: Bearer `).
     #[serde(default)]
     pub auth_mode: GoogleAuthMode,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Compatibility class scoped into [`ReplayCompatibilityKey`] together with the model family.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -163,7 +163,7 @@ pub struct GoogleGeminiConfig {
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed).
     #[serde(default)]
     pub redirect_policy: RedirectPolicy,
-    /// Request timeout in milliseconds passed to the HTTP broker.
+    /// Longest wait for the response headers and for each next part of the body, in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Whether to target `:streamGenerateContent?alt=sse` (`true`) or `:generateContent` (`false`).
@@ -327,14 +327,35 @@ impl GoogleGeminiConfig {
 
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s
     /// (`thoughtSignature` blocks and function-call correlation metadata).
+    ///
+    /// The key is for the configured model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for_model(&self.model)
+    }
+
+    /// Derive the [`ReplayCompatibilityKey`] for `model`, which a request plan can choose.
+    pub fn compatibility_key_for_model(&self, model: &str) -> ReplayCompatibilityKey {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: GOOGLE_GEMINI_API_FAMILY.to_owned(),
             endpoint: self.api_base_url.trim().trim_end_matches('/').to_owned(),
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
     }
+}
+
+/// Model family of `model`: its name without `models/`, `-latest` or a version such as `-001`.
+///
+/// Thought signatures are only replayed to the family that produced them.
+pub fn model_family(model: &str) -> String {
+    let name = model.trim().to_ascii_lowercase();
+    let name = name.strip_prefix("models/").unwrap_or(&name);
+    let is_version =
+        |suffix: &str| suffix.len() == 3 && suffix.bytes().all(|byte| byte.is_ascii_digit());
+    name.rsplit_once('-')
+        .filter(|(_, suffix)| *suffix == "latest" || is_version(suffix))
+        .map_or(name, |(family, _)| family)
+        .to_owned()
 }
