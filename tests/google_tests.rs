@@ -1152,11 +1152,11 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
 }
 
 // ============================================================================
-// TEST 7 (M4): HTTP Error-Body Credential Scrubbing & Bounded Lazy SSE Parsing
+// TEST 7: HTTP Error-Body Credential Scrubbing & Bounded Lazy SSE Parsing
 // ============================================================================
 
 #[tokio::test]
-async fn test_7_m4_error_body_scrubbing_and_sse_line_body_bounds() {
+async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
     let plan = base_plan(
         1,
         vec![msg(
