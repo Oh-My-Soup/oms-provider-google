@@ -2,10 +2,7 @@
 //! `thoughtSignature` capture, safety/recitation isolation, usage accounting, and
 //! RFC-0001 B4 native function-call correlation validation.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap},
-};
+use std::collections::HashMap;
 
 use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
@@ -13,23 +10,19 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
+pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
+use oms_provider_support::{SseBodyError, read_sse_body, scrub_error_label};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{GoogleError, MalformedCorrelationKind},
+    error::{ERROR_FORMAT, GoogleError, MalformedCorrelationKind},
     replay::{
         GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
         GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, store_verified_payload,
     },
 };
-
-/// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
-pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
-
-/// Hard upper bound on a single SSE line or accumulated SSE frame payload (4 MiB).
-pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Gemini response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,30 +32,6 @@ pub struct ParseContext {
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
     pub now_unix_ms: u64,
-}
-
-/// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
-/// versus non-streaming JSON (single object or JSON chunk array).
-pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("content-type") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("text/event-stream") {
-                return true;
-            }
-            if lower.contains("application/json") {
-                return false;
-            }
-        }
-    }
-    let rest = body
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .and_then(|pos| body.get(pos..))
-        .unwrap_or_default();
-    !rest.starts_with(b"{")
-        && !rest.starts_with(b"[")
-        && (rest.starts_with(b"data:") || rest.starts_with(b"event:") || rest.starts_with(b":"))
 }
 
 /// Tracks whether a Gemini `functionCall` omitted `"id"` (positional API version) or
@@ -117,62 +86,15 @@ pub async fn parse_generate_content_stream(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
-    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
-        return Err(GoogleError::MalformedResponse(format!(
-            "Google Gemini SSE body length {} exceeds maximum allowed {} bytes",
-            sse_bytes.len(),
-            MAX_SSE_BODY_BYTES
-        )));
-    }
-
-    let text = std::str::from_utf8(sse_bytes).map_err(|error| {
-        GoogleError::MalformedResponse(format!("SSE body is not valid UTF-8: {error}"))
-    })?;
-
+    let sse_error =
+        |error: SseBodyError| GoogleError::MalformedResponse(error.describe("Google Gemini"));
     let mut acc = StreamAccumulator::default();
-    let mut current_data_lines: Vec<&str> = Vec::new();
-    let mut current_frame_bytes: usize = 0;
 
-    for line in text.lines().flat_map(|segment| segment.split('\r')) {
-        if line.len() > MAX_SSE_LINE_BYTES {
-            return Err(GoogleError::MalformedResponse(format!(
-                "Google Gemini SSE line length {} exceeds maximum allowed {} bytes",
-                line.len(),
-                MAX_SSE_LINE_BYTES
-            )));
+    for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
+        let frame = frame.map_err(sse_error)?;
+        if process_sse_data(&frame.data, &mut acc, ctx, id_alloc, event_tx).await? {
+            break;
         }
-        if line.is_empty() {
-            if !current_data_lines.is_empty() {
-                current_frame_bytes = 0;
-                let done = process_sse_data(&current_data_lines, &mut acc, ctx, id_alloc, event_tx)
-                    .await?;
-                current_data_lines.clear();
-                if done {
-                    break;
-                }
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            let data = rest.strip_prefix(' ').unwrap_or(rest);
-            let added = data
-                .len()
-                .saturating_add(usize::from(!current_data_lines.is_empty()));
-            current_frame_bytes = current_frame_bytes.saturating_add(added);
-            if current_frame_bytes > MAX_SSE_LINE_BYTES {
-                return Err(GoogleError::MalformedResponse(format!(
-                    "Google Gemini SSE frame data length {current_frame_bytes} exceeds maximum allowed {MAX_SSE_LINE_BYTES} bytes"
-                )));
-            }
-            current_data_lines.push(data);
-        }
-    }
-
-    if !current_data_lines.is_empty() {
-        let _ = process_sse_data(&current_data_lines, &mut acc, ctx, id_alloc, event_tx).await?;
     }
 
     if !acc.seen_any_chunk {
@@ -185,18 +107,13 @@ pub async fn parse_generate_content_stream(
 }
 
 async fn process_sse_data(
-    data_lines: &[&str],
+    data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<bool, GoogleError> {
-    let raw: Cow<'_, str> = if let [line] = data_lines {
-        Cow::Borrowed(*line)
-    } else {
-        Cow::Owned(data_lines.join("\n"))
-    };
-    let trimmed = raw.trim();
+    let trimmed = data.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -273,7 +190,7 @@ async fn ingest_chunk(
 
     // Top-level or in-band error object.
     if let Some(err_obj) = chunk.get("error").filter(|error| !error.is_null()) {
-        let (code, message) = extract_error_fields(Some(err_obj), "Google Gemini API error");
+        let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Google Gemini API error");
         return Err(GoogleError::ProviderResponseFailed { code, message });
     }
 
@@ -642,7 +559,7 @@ async fn finalize_turn(
                             GoogleError::MalformedNativeCorrelation {
                                 kind: MalformedCorrelationKind::EmptyExplicitCallId,
                                 logical_call_ids: vec![logical_call_id],
-                                native_call_id: Some(trimmed.to_owned()),
+                                native_call_id: Some(scrub_error_label(trimmed)),
                                 detail: format!("invalid explicit functionCall.id: {error}"),
                             }
                         })?)
@@ -753,7 +670,7 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> 
                 logical_call_ids: vec![*logical_call_id],
                 native_call_id: match explicit_id {
                     ExplicitIdField::Explicit(id) if !id.trim().is_empty() => {
-                        Some(id.trim().to_owned())
+                        Some(scrub_error_label(id.trim()))
                     }
                     _ => None,
                 },
@@ -771,7 +688,8 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> 
                     logical_call_ids: vec![*logical_call_id],
                     native_call_id: None,
                     detail: format!(
-                        "functionCall `{raw_name}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution"
+                        "functionCall `{}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution",
+                        scrub_error_label(raw_name)
                     ),
                 });
             }
@@ -779,9 +697,10 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> 
                 return Err(GoogleError::MalformedNativeCorrelation {
                     kind: MalformedCorrelationKind::EmptyExplicitCallId,
                     logical_call_ids: vec![*logical_call_id],
-                    native_call_id: Some(trimmed.to_owned()),
+                    native_call_id: Some(scrub_error_label(trimmed)),
                     detail: format!(
-                        "functionCall `{raw_name}` ({logical_call_id}) supplied invalid explicit id: {err}"
+                        "functionCall `{}` ({logical_call_id}) supplied invalid explicit id: {err}",
+                        scrub_error_label(raw_name)
                     ),
                 });
             }
@@ -802,9 +721,10 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> 
                 return Err(GoogleError::MalformedNativeCorrelation {
                     kind: MalformedCorrelationKind::DuplicateExplicitCallId,
                     logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(native_id.clone()),
+                    native_call_id: Some(scrub_error_label(&native_id)),
                     detail: format!(
-                        "duplicate explicit Gemini functionCall.id `{native_id}` across {} calls ({:?}); batch rejected before execution",
+                        "duplicate explicit Gemini functionCall.id `{}` across {} calls ({:?}); batch rejected before execution",
+                        scrub_error_label(&native_id),
                         logical_ids.len(),
                         logical_ids
                     ),
@@ -951,27 +871,6 @@ fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
         cached_input_tokens: cached,
         reasoning_tokens: thoughts,
     })
-}
-
-fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<String>, String) {
-    let Some(val) = err_val else {
-        return (None, default_msg.to_owned());
-    };
-    let code = val
-        .get("status")
-        .and_then(Value::as_str)
-        .map(crate::scrub::scrub_error_label)
-        .or_else(|| {
-            val.get("code")
-                .and_then(Value::as_i64)
-                .map(|n| n.to_string())
-        });
-    let message = val
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), crate::scrub::scrub_error_message);
-    (code, message)
 }
 
 async fn ensure_acknowledged(
