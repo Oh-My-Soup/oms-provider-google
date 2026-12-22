@@ -2,22 +2,28 @@
 //! `thoughtSignature` capture, safety/recitation isolation, usage accounting, and
 //! RFC-0001 B4 native function-call correlation validation.
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
-use crate::error::{GoogleError, MalformedCorrelationKind};
-use crate::replay::{
-    store_verified_payload, GoogleCallCorrelation, GoogleCorrelationPayload,
-    GoogleSignedBlocksPayload, GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore,
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
 };
+
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId, ProviderCallId,
-    ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
-    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
-    PROVIDER_ATTACHMENT_VERSION,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
+    ToolCallSpec, TurnId,
 };
-use serde_json::{json, Value};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{GoogleError, MalformedCorrelationKind},
+    replay::{
+        GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
+        GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, store_verified_payload,
+    },
+};
 
 /// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
 pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -136,14 +142,8 @@ pub async fn parse_generate_content_stream(
         if line.is_empty() {
             if !current_data_lines.is_empty() {
                 current_frame_bytes = 0;
-                let done = process_sse_data(
-                    &current_data_lines,
-                    &mut acc,
-                    ctx,
-                    id_alloc,
-                    event_tx,
-                )
-                .await?;
+                let done = process_sse_data(&current_data_lines, &mut acc, ctx, id_alloc, event_tx)
+                    .await?;
                 current_data_lines.clear();
                 if done {
                     break;
@@ -653,7 +653,9 @@ async fn finalize_turn(
                         thought_signature: sig,
                         text: None,
                         tool_name: Some(raw_name.clone()),
-                        provider_call_id: provider_call_id.as_ref().map(|id| id.as_str().to_owned()),
+                        provider_call_id: provider_call_id
+                            .as_ref()
+                            .map(|id| id.as_str().to_owned()),
                         logical_call_id: Some(logical_call_id),
                     });
                 }
@@ -698,7 +700,11 @@ async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
@@ -949,7 +955,11 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
         .get("status")
         .and_then(Value::as_str)
         .map(crate::error::scrub_credentials)
-        .or_else(|| val.get("code").and_then(Value::as_i64).map(|n| n.to_string()));
+        .or_else(|| {
+            val.get("code")
+                .and_then(Value::as_i64)
+                .map(|n| n.to_string())
+        });
     let message = val
         .get("message")
         .and_then(Value::as_str)

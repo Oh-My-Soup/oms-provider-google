@@ -2,19 +2,11 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use crate::config::{
-    Clock, EpochProvider, GoogleGeminiConfig, LogicalCallIdAllocator, StaticEpochProvider,
-    SystemClock, PROVIDER_MODULE_ID,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
 };
-use crate::encode::{
-    encode_generate_content_request_with_options, ContributionResolver, EncodeOptions,
-    EncodedGenerateContentRequest,
-};
-use crate::error::GoogleError;
-use crate::parse::{
-    is_sse_response, parse_generate_content_body, parse_generate_content_stream, ParseContext,
-};
-use crate::replay::{InMemoryReplayPayloadStore, ReplayPayloadStore};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -23,9 +15,23 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, EpochProvider, GoogleGeminiConfig, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedGenerateContentRequest,
+        encode_generate_content_request_with_options,
+    },
+    error::GoogleError,
+    parse::{
+        ParseContext, is_sse_response, parse_generate_content_body, parse_generate_content_stream,
+    },
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+};
 
 /// Google Gemini GenerateContent API provider (OMS v2 Slot 1).
 ///
@@ -416,7 +422,8 @@ impl GoogleGeminiProvider {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
 
-        let encoded = encode_generate_content_request_with_options(&self.config, &plan, &encode_opts)?;
+        let encoded =
+            encode_generate_content_request_with_options(&self.config, &plan, &encode_opts)?;
         let http_req = self.build_http_request(&encoded)?;
 
         let http_resp = self

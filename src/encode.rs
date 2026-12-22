@@ -10,20 +10,24 @@
 //!   `functionResponse` parts ordered strictly in canonical `functionCall` order (supporting
 //!   both explicit `functionCall.id` and positional id-less Gemini correlation!).
 
-use crate::config::{GoogleGeminiConfig, PROVIDER_MODULE_ID};
-use crate::error::{GoogleError, MalformedCorrelationKind};
-use crate::replay::{
-    load_verified_payload, GoogleCallCorrelation, GoogleCorrelationPayload,
-    GoogleSignedBlocksPayload, GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
     LogicalCallId, MessageRole, PromptRegion, ProviderCallId, ProviderRequestPlan,
     ReplayCompatibilityKey, ReplayMode, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock,
     TurnId,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{GoogleGeminiConfig, PROVIDER_MODULE_ID},
+    error::{GoogleError, MalformedCorrelationKind},
+    replay::{
+        GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
+        GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, load_verified_payload,
+    },
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -102,7 +106,10 @@ pub struct EncodedGenerateContentRequest {
 }
 
 /// Resolve effective model identifier (`plan.model` falls back to `config.model`).
-pub fn effective_model<'a>(config: &'a GoogleGeminiConfig, plan: &'a ProviderRequestPlan) -> &'a str {
+pub fn effective_model<'a>(
+    config: &'a GoogleGeminiConfig,
+    plan: &'a ProviderRequestPlan,
+) -> &'a str {
     let plan_model = plan.model.trim();
     if plan_model.is_empty() {
         config.model.trim()
@@ -168,11 +175,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -585,8 +597,7 @@ pub fn encode_generate_content_request_with_options(
     }
 
     let body_val = Value::Object(body);
-    let body_bytes =
-        serde_json::to_vec(&body_val).map_err(|e| GoogleError::Json(e.to_string()))?;
+    let body_bytes = serde_json::to_vec(&body_val).map_err(|e| GoogleError::Json(e.to_string()))?;
 
     Ok(EncodedGenerateContentRequest {
         endpoint_url,
@@ -709,7 +720,10 @@ fn encode_function_call_part(
         return Err(GoogleError::MalformedNativeCorrelation {
             kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
             logical_call_ids: vec![spec.logical_call_id],
-            native_call_id: spec.provider_call_id.as_ref().map(|id| id.as_str().to_owned()),
+            native_call_id: spec
+                .provider_call_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
             detail: format!(
                 "cannot replay host functionCall ({}) with empty tool_name",
                 spec.logical_call_id
@@ -754,9 +768,7 @@ fn find_matching_fc_signature(
     // 2. Exact explicit ProviderCallId match.
     if let Some(ref native_id) = spec.provider_call_id {
         for (i, rec) in fc_records.iter().enumerate() {
-            if !used.contains(&i)
-                && rec.provider_call_id.as_deref() == Some(native_id.as_str())
-            {
+            if !used.contains(&i) && rec.provider_call_id.as_deref() == Some(native_id.as_str()) {
                 used.insert(i);
                 return Some(rec.thought_signature.clone());
             }
@@ -779,7 +791,10 @@ fn build_generation_config(config: &GoogleGeminiConfig) -> Option<Value> {
     }
     if let Some(ref thinking) = config.thinking {
         let mut tc = Map::new();
-        tc.insert("includeThoughts".to_owned(), Value::Bool(thinking.include_thoughts));
+        tc.insert(
+            "includeThoughts".to_owned(),
+            Value::Bool(thinking.include_thoughts),
+        );
         if let Some(budget) = thinking.thinking_budget {
             tc.insert("thinkingBudget".to_owned(), json!(budget));
         }
@@ -1014,11 +1029,16 @@ fn collect_extra_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();

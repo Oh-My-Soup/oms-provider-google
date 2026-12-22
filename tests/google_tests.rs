@@ -3,29 +3,32 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
     CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot,
-    EffectLifecycleState, HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch, MessageRole,
-    ModuleId, ModuleManifest, MountMode, NetworkProtocol, PolicyEpoch,
-    ProviderAccountAffinity, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
-    RedirectPolicy, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, RunId, SchedulingClass,
-    SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput,
-    ToolResultBlock, TrustClass, TurnId,
+    EffectLifecycleState, HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch, MessageRole, ModuleId,
+    ModuleManifest, MountMode, NetworkProtocol, PolicyEpoch, ProviderAccountAffinity,
+    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayAttachment,
+    ReplayCompatibilityKey, ReplayMode, RunId, SchedulingClass, SecretHandleId, SessionId,
+    SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_google::{
+    AtomicEpochProvider, DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions, EpochSnapshot, FixedClock,
+    GOOGLE_GEMINI_API_FAMILY, GoogleAuthMode, GoogleError, GoogleGeminiConfig,
+    GoogleGeminiProvider, GoogleThinkingConfig, GoogleThinkingLevel, InMemoryReplayPayloadStore,
+    LogicalCallIdAllocator, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore,
     encode_generate_content_request_with_options, encode_tool_outcome,
-    parse_generate_content_stream, AtomicEpochProvider, EncodeOptions, EpochSnapshot, FixedClock,
-    GoogleAuthMode, GoogleError, GoogleGeminiConfig, GoogleGeminiProvider, GoogleThinkingConfig,
-    GoogleThinkingLevel, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
-    MalformedCorrelationKind, ParseContext, ReplayPayloadStore, DEFAULT_GOOGLE_API_BASE_URL,
-    GOOGLE_GEMINI_API_FAMILY, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, PROVIDER_MODULE_ID,
+    parse_generate_content_stream,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 // ============================================================================
@@ -196,7 +199,10 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
         "data: {\"responseId\":\"gem_resp_002\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Workspace looks clean.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":450,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":0,\"cachedContentTokenCount\":120,\"totalTokenCount\":462}}\n\n"
     );
 
-    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(&sse_turn1), sse_ok(sse_turn2)]));
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        sse_ok(&sse_turn1),
+        sse_ok(sse_turn2),
+    ]));
     let clock = Arc::new(FixedClock::new(1_700_000_500_000));
     let provider = GoogleGeminiProvider::new(default_config(), broker.clone())
         .unwrap()
@@ -277,7 +283,10 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
             model_compat_class: "anthropic-messages-v1".to_owned(),
             encoding_rev: "messages-v1".to_owned(),
         },
-        payload_ref: BlobRef::new("blob:sha256:0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+        payload_ref: BlobRef::new(
+            "blob:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap(),
         replay_mode: ReplayMode::SignedBlock,
     };
 
@@ -293,7 +302,13 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
                     text: "Inspect Cargo.toml and src".to_owned(),
                 }],
             ),
-            msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content),
+            msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                res1.assistant_content,
+            ),
             // Tool results delivered out of order (call #2 first, call #1 second)!
             msg(
                 3,
@@ -341,10 +356,12 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
         "expected atomic exchange group [2, 3, 4], got {:?}",
         constraints.atomic_exchange_groups
     );
-    assert!(constraints
-        .protected_spans
-        .iter()
-        .any(|s| s.start_entry <= 2 && s.end_entry >= 2));
+    assert!(
+        constraints
+            .protected_spans
+            .iter()
+            .any(|s| s.start_entry <= 2 && s.end_entry >= 2)
+    );
 
     // Verify foreign attachment stripped safely.
     let encoded_check = encode_generate_content_request_with_options(
@@ -480,10 +497,11 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
         res1.tool_calls[0].logical_call_id,
         res1.tool_calls[1].logical_call_id
     );
-    assert!(res1
-        .replay_attachments
-        .iter()
-        .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata));
+    assert!(
+        res1.replay_attachments
+            .iter()
+            .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata)
+    );
 
     let mut plan2 = base_plan(
         2,
@@ -497,7 +515,13 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
                     text: "Read a.rs and list src".to_owned(),
                 }],
             ),
-            msg(2, Some(1), 1, MessageRole::Assistant, res1.assistant_content),
+            msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                res1.assistant_content,
+            ),
             // Reverse order of positional results!
             msg(
                 3,
@@ -562,9 +586,10 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!ev_dup
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_dup.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Explicit empty `id` rejection!
     let (tx_empty_id, rx_empty_id) = mpsc::channel(32);
@@ -580,9 +605,10 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
             ..
         }
     ));
-    assert!(!ev_empty_id
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_empty_id.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Missing/empty `functionCall.name` rejection!
     let (tx_empty_name, rx_empty_name) = mpsc::channel(32);
@@ -598,9 +624,10 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
             ..
         }
     ));
-    assert!(!ev_empty_name
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!ev_empty_name.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 }
 
 // ============================================================================
@@ -691,9 +718,10 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     assert_eq!(r1.usage.cached_input_tokens, 50);
     assert_eq!(r1.usage.reasoning_tokens, 30);
     assert_eq!(r1.usage.output_tokens, 44);
-    assert!(!e1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
+    assert!(
+        !e1.iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
     assert!(e1.iter().any(|e| matches!(
         e,
         ProviderEvent::RefusalDiagnostic { provider_code: Some(c), .. } if c == "SAFETY"
@@ -777,9 +805,10 @@ async fn test_4_brokered_auth_redirect_policy_and_manifest_validation() {
     )));
 
     // 2. Reject forbidden `RedirectPolicy::AllowListedOrigins` and query-string `?key=`.
-    let bad_redirect_cfg = default_config().with_redirect_policy(RedirectPolicy::AllowListedOrigins {
-        origins: vec!["https://attacker.example".to_owned()],
-    });
+    let bad_redirect_cfg =
+        default_config().with_redirect_policy(RedirectPolicy::AllowListedOrigins {
+            origins: vec!["https://attacker.example".to_owned()],
+        });
     assert!(matches!(
         GoogleGeminiProvider::new(bad_redirect_cfg, Arc::new(MockHttpBroker::new(Vec::new()))),
         Err(GoogleError::InvalidConfig(_))
@@ -999,7 +1028,9 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
         headers: BTreeMap::new(),
         body: br#"{"error":{"code":503,"message":"Backend unavailable","status":"UNAVAILABLE"}}"#
             .to_vec(),
-        final_url: format!("{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+        final_url: format!(
+            "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ),
         redirect_count: 0,
     });
 
@@ -1172,8 +1203,9 @@ async fn test_7_m4_error_body_scrubbing_and_sse_line_body_bounds() {
     let http_500_raw = Ok(HttpBrokerResponse {
         status: 500,
         headers: BTreeMap::new(),
-        body: b"Gateway failure for x-goog-api-key: AIzaSyAnotherLeak12345 and Bearer oauth_raw_888"
-            .to_vec(),
+        body:
+            b"Gateway failure for x-goog-api-key: AIzaSyAnotherLeak12345 and Bearer oauth_raw_888"
+                .to_vec(),
         final_url: endpoint,
         redirect_count: 0,
     });
