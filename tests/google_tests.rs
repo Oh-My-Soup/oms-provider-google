@@ -1173,6 +1173,31 @@ async fn test_7_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
     );
 
+    // In-band error.
+    let chunk = json!({ "error": {
+        "status": format!("sk-in-status {}", "c ".repeat(200)),
+        "message": format!("bad ya29.in-message {}", "m ".repeat(600))
+    }});
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(&format!(
+        "data: {chunk}\n\n"
+    )))]));
+    let provider = GoogleGeminiProvider::new(default_config(), broker).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    match provider
+        .stream_turn_typed(plan.clone(), tx)
+        .await
+        .expect_err("an in-band error must fail")
+    {
+        GoogleError::ProviderResponseFailed { code, message } => {
+            let code = code.unwrap();
+            assert!(code.starts_with("[REDACTED] c"), "{code}");
+            assert!(code.len() <= 131, "{}", code.len());
+            assert!(message.starts_with("bad [REDACTED] m"), "{message}");
+            assert!(message.len() <= 515, "{}", message.len());
+        }
+        other => panic!("expected ProviderResponseFailed, got {other:?}"),
+    }
+
     // 7A: JSON HTTP 400/401 echoing `AIza...`, `Bearer ...`, and `?key=...`
     let http_401_json = Ok(HttpBrokerResponse {
         status: 401,
