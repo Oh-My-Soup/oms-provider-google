@@ -257,7 +257,7 @@ impl GoogleGeminiConfig {
         self
     }
 
-    /// Resolve the exact Gemini GenerateContent HTTP endpoint URL for `model`.
+    /// Resolve the exact Gemini `GenerateContent` HTTP endpoint URL for `model`.
     ///
     /// Never embeds API keys in query parameters; credentials flow exclusively via
     /// [`oms_contracts::HttpBrokerRequest::credential_header`].
@@ -384,6 +384,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider suitable for live `oms-runtime` integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names mirror the `EpochSnapshot` fields they store"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -438,8 +442,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

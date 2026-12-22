@@ -65,10 +65,10 @@ impl HttpCredentialBroker for MockHttpBroker {
     }
 }
 
-fn sse_ok(body: &str) -> Result<HttpBrokerResponse, SdkError> {
+fn sse_ok(body: &str) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
         body: body.as_bytes().to_vec(),
@@ -76,19 +76,19 @@ fn sse_ok(body: &str) -> Result<HttpBrokerResponse, SdkError> {
             "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         ),
         redirect_count: 0,
-    })
+    }
 }
 
-fn json_ok(body: Value) -> Result<HttpBrokerResponse, SdkError> {
+fn json_ok(body: &Value) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
-        body: serde_json::to_vec(&body).unwrap(),
+        body: serde_json::to_vec(body).unwrap(),
         final_url: format!("{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:generateContent"),
         redirect_count: 0,
-    })
+    }
 }
 
 fn default_config() -> GoogleGeminiConfig {
@@ -195,13 +195,11 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
         fc_sig = fc_sig
     );
 
-    let sse_turn2 = concat!(
-        "data: {\"responseId\":\"gem_resp_002\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Workspace looks clean.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":450,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":0,\"cachedContentTokenCount\":120,\"totalTokenCount\":462}}\n\n"
-    );
+    let sse_turn2 = "data: {\"responseId\":\"gem_resp_002\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Workspace looks clean.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":450,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":0,\"cachedContentTokenCount\":120,\"totalTokenCount\":462}}\n\n";
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(&sse_turn1),
-        sse_ok(sse_turn2),
+        Ok(sse_ok(&sse_turn1)),
+        Ok(sse_ok(sse_turn2)),
     ]));
     let clock = Arc::new(FixedClock::new(1_700_000_500_000));
     let provider = GoogleGeminiProvider::new(default_config(), broker.clone())
@@ -256,15 +254,15 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
     );
 
     // Verify Thought + Text deltas & SignedBlock attachment were streamed.
-    assert!(events1.iter().any(|e| matches!(
-        e,
+    assert!(events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::ReasoningDelta { delta } if delta.contains("Checking workspace")
     )));
-    assert!(events1.iter().any(|e| matches!(
-        e,
-        ProviderEvent::ReplayAttachmentProduced(a)
-        if a.replay_mode == ReplayMode::SignedBlock
-            && a.compatibility_key.api_family == GOOGLE_GEMINI_API_FAMILY
+    assert!(events1.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ReplayAttachmentProduced(attachment)
+        if attachment.replay_mode == ReplayMode::SignedBlock
+            && attachment.compatibility_key.api_family == GOOGLE_GEMINI_API_FAMILY
     )));
 
     // Turn 2: feed results in REVERSE order to verify canonical ordering restoration,
@@ -352,7 +350,7 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
         constraints
             .atomic_exchange_groups
             .iter()
-            .any(|g| g == &vec![2, 3, 4]),
+            .any(|group| group == &vec![2, 3, 4]),
         "expected atomic exchange group [2, 3, 4], got {:?}",
         constraints.atomic_exchange_groups
     );
@@ -360,7 +358,7 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
         constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry <= 2 && s.end_entry >= 2)
+            .any(|span| span.start_entry <= 2 && span.end_entry >= 2)
     );
 
     // Verify foreign attachment stripped safely.
@@ -442,34 +440,24 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
     // Part A: Id-less parallel Gemini calls (API version that omits `functionCall.id`)
     // MUST succeed with `provider_call_id: None`, distinct monotonic `LogicalCallId`s,
     // `CorrelationMetadata`, and canonical positional `functionResponse` ordering on Turn 2!
-    let positional_sse = concat!(
-        "data: {\"responseId\":\"gem_pos_01\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"name\":\"list_dir\",\"args\":{\"path\":\"src\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
-    let positional_turn2 = concat!(
-        "data: {\"responseId\":\"gem_pos_02\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let positional_sse = "data: {\"responseId\":\"gem_pos_01\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"name\":\"list_dir\",\"args\":{\"path\":\"src\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let positional_turn2 = "data: {\"responseId\":\"gem_pos_02\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}]}\n\n";
 
     // Part B: Colliding explicit `functionCall.id` -> B4 rejection BEFORE execution!
-    let dup_id_sse = concat!(
-        "data: {\"responseId\":\"gem_dup_01\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_SAME\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"id\":\"call_SAME\",\"name\":\"list_dir\",\"args\":{\"path\":\".\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let dup_id_sse = "data: {\"responseId\":\"gem_dup_01\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_SAME\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}},{\"functionCall\":{\"id\":\"call_SAME\",\"name\":\"list_dir\",\"args\":{\"path\":\".\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
 
     // Part C: Explicit empty `functionCall.id: "  "` -> B4 rejection!
-    let empty_id_sse = concat!(
-        "data: {\"responseId\":\"gem_empty_id\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"  \",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let empty_id_sse = "data: {\"responseId\":\"gem_empty_id\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"  \",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n";
 
     // Part D: Missing/empty `functionCall.name` -> B4 rejection!
-    let empty_name_sse = concat!(
-        "data: {\"responseId\":\"gem_empty_name\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"   \",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
+    let empty_name_sse = "data: {\"responseId\":\"gem_empty_name\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"   \",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n";
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(positional_sse),
-        sse_ok(positional_turn2),
-        sse_ok(dup_id_sse),
-        sse_ok(empty_id_sse),
-        sse_ok(empty_name_sse),
+        Ok(sse_ok(positional_sse)),
+        Ok(sse_ok(positional_turn2)),
+        Ok(sse_ok(dup_id_sse)),
+        Ok(sse_ok(empty_id_sse)),
+        Ok(sse_ok(empty_name_sse)),
     ]));
     let provider = GoogleGeminiProvider::new(default_config(), broker.clone()).unwrap();
 
@@ -500,7 +488,7 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
     assert!(
         res1.replay_attachments
             .iter()
-            .any(|a| a.replay_mode == ReplayMode::CorrelationMetadata)
+            .any(|attachment| attachment.replay_mode == ReplayMode::CorrelationMetadata)
     );
 
     let mut plan2 = base_plan(
@@ -586,8 +574,8 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!ev_dup.iter().any(|e| matches!(
-        e,
+    assert!(!ev_dup.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -605,8 +593,8 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
             ..
         }
     ));
-    assert!(!ev_empty_id.iter().any(|e| matches!(
-        e,
+    assert!(!ev_empty_id.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -624,8 +612,8 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
             ..
         }
     ));
-    assert!(!ev_empty_name.iter().any(|e| matches!(
-        e,
+    assert!(!ev_empty_name.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 }
@@ -638,9 +626,7 @@ async fn test_2_parallel_positional_calls_and_b4_duplicate_id_and_empty_name_rej
 #[tokio::test]
 async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() {
     // 1. SAFETY finishReason isolates streamed partial content & tool calls from canonical replay.
-    let safety_sse = concat!(
-        "data: {\"responseId\":\"gem_safe_01\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Partial unsafe draft\"},{\"functionCall\":{\"id\":\"fc_blocked\",\"name\":\"read_file\",\"args\":{\"path\":\"x\"}}}]},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":220,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":30,\"cachedContentTokenCount\":50,\"totalTokenCount\":264}}\n\n"
-    );
+    let safety_sse = "data: {\"responseId\":\"gem_safe_01\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Partial unsafe draft\"},{\"functionCall\":{\"id\":\"fc_blocked\",\"name\":\"read_file\",\"args\":{\"path\":\"x\"}}}]},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":220,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":30,\"cachedContentTokenCount\":50,\"totalTokenCount\":264}}\n\n";
 
     // 2. RECITATION finishReason (via JSON chunk array fallback!).
     let recitation_json_array = json!([
@@ -686,10 +672,10 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(safety_sse),
-        json_ok(recitation_json_array),
-        json_ok(prompt_blocked_json),
-        json_ok(malformed_fc_json),
+        Ok(sse_ok(safety_sse)),
+        Ok(json_ok(&recitation_json_array)),
+        Ok(json_ok(&prompt_blocked_json)),
+        Ok(json_ok(&malformed_fc_json)),
     ]));
     let provider = GoogleGeminiProvider::new(default_config(), broker).unwrap();
 
@@ -712,19 +698,19 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     let r1 = provider.stream_turn(plan.clone(), tx1).await.unwrap();
     let e1 = drain_events(rx1).await;
     assert_eq!(r1.finish_reason, ProviderFinishReason::ContentFilter);
-    assert!(r1.assistant_content.is_empty());
-    assert!(r1.tool_calls.is_empty());
+    assert_eq!(r1.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(r1.tool_calls, [] as [oms_contracts::ToolCallSpec; 0]);
     assert_eq!(r1.usage.input_tokens, 220);
     assert_eq!(r1.usage.cached_input_tokens, 50);
     assert_eq!(r1.usage.reasoning_tokens, 30);
     assert_eq!(r1.usage.output_tokens, 44);
     assert!(
         !e1.iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
-    assert!(e1.iter().any(|e| matches!(
-        e,
-        ProviderEvent::RefusalDiagnostic { provider_code: Some(c), .. } if c == "SAFETY"
+    assert!(e1.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == "SAFETY"
     )));
 
     // 2. RECITATION
@@ -732,10 +718,10 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     let r2 = provider.stream_turn(plan.clone(), tx2).await.unwrap();
     let e2 = drain_events(rx2).await;
     assert_eq!(r2.finish_reason, ProviderFinishReason::ContentFilter);
-    assert!(r2.assistant_content.is_empty());
-    assert!(e2.iter().any(|e| matches!(
-        e,
-        ProviderEvent::RefusalDiagnostic { provider_code: Some(c), .. } if c == "RECITATION"
+    assert_eq!(r2.assistant_content, [] as [ContentBlock; 0]);
+    assert!(e2.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == "RECITATION"
     )));
 
     // 3. promptFeedback.blockReason
@@ -743,14 +729,14 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     let r3 = provider.stream_turn(plan.clone(), tx3).await.unwrap();
     let e3 = drain_events(rx3).await;
     assert_eq!(r3.finish_reason, ProviderFinishReason::ContentFilter);
-    assert!(r3.assistant_content.is_empty());
+    assert_eq!(r3.assistant_content, [] as [ContentBlock; 0]);
     assert_eq!(r3.usage.input_tokens, 95);
-    assert!(e3.iter().any(|e| matches!(
-        e,
+    assert!(e3.iter().any(|event| matches!(
+        event,
         ProviderEvent::RefusalDiagnostic {
             message,
-            provider_code: Some(c),
-        } if c == "PROHIBITED_CONTENT" && message.contains("Prompt violates safety policy")
+            provider_code: Some(code),
+        } if code == "PROHIBITED_CONTENT" && message.contains("Prompt violates safety policy")
     )));
 
     // 4. MALFORMED_FUNCTION_CALL
@@ -758,11 +744,11 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     let r4 = provider.stream_turn(plan, tx4).await.unwrap();
     let e4 = drain_events(rx4).await;
     assert_eq!(r4.finish_reason, ProviderFinishReason::Error);
-    assert!(r4.assistant_content.is_empty());
-    assert!(e4.iter().any(|e| matches!(
-        e,
-        ProviderEvent::RefusalDiagnostic { provider_code: Some(c), .. }
-        if c == "MALFORMED_FUNCTION_CALL"
+    assert_eq!(r4.assistant_content, [] as [ContentBlock; 0]);
+    assert!(e4.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. }
+        if code == "MALFORMED_FUNCTION_CALL"
     )));
 }
 
@@ -836,8 +822,8 @@ async fn test_4_brokered_auth_redirect_policy_and_manifest_validation() {
         "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6 }
     });
     let broker = Arc::new(MockHttpBroker::new(vec![
-        json_ok(ok_resp.clone()),
-        json_ok(ok_resp),
+        Ok(json_ok(&ok_resp)),
+        Ok(json_ok(&ok_resp)),
     ]));
     let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
         lease_epoch: LeaseEpoch::new(4),
@@ -956,7 +942,7 @@ async fn test_5_error_tool_outcomes_and_replay_digest_integrity() {
             .get("error")
             .and_then(Value::as_str)
             .expect("error outcome MUST populate `error` key");
-        assert!(!err_str.trim().is_empty());
+        assert_ne!(err_str.trim(), "");
     }
 
     // Tampered SHA-256 blob in ReplayPayloadStore MUST fail with ReplayIntegrityError.
@@ -1019,9 +1005,7 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
         }]
     });
 
-    let inband_err_sse = concat!(
-        "data: {\"error\":{\"code\":429,\"message\":\"Resource exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"
-    );
+    let inband_err_sse = "data: {\"error\":{\"code\":429,\"message\":\"Resource exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n";
 
     let http_503 = Ok(HttpBrokerResponse {
         status: 503,
@@ -1035,9 +1019,9 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(&sig_only_sse),
-        json_ok(turn2_ok),
-        sse_ok(inband_err_sse),
+        Ok(sse_ok(&sig_only_sse)),
+        Ok(json_ok(&turn2_ok)),
+        Ok(sse_ok(inband_err_sse)),
         http_503,
     ]));
     let provider = GoogleGeminiProvider::new(default_config(), broker.clone()).unwrap();
@@ -1129,9 +1113,9 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
     assert!(matches!(
         err_inband,
         GoogleError::ProviderResponseFailed {
-            code: Some(ref c),
+            code: Some(ref code),
             ..
-        } if c == "RESOURCE_EXHAUSTED"
+        } if code == "RESOURCE_EXHAUSTED"
     ));
 
     // HTTP 503 -> GoogleError::HttpStatus
@@ -1159,9 +1143,9 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
         err_http,
         GoogleError::HttpStatus {
             status: 503,
-            provider_code: Some(ref c),
+            provider_code: Some(ref code),
             ..
-        } if c == "UNAVAILABLE"
+        } if code == "UNAVAILABLE"
     ));
 }
 
@@ -1277,7 +1261,7 @@ async fn test_7_m4_error_body_scrubbing_and_sse_line_body_bounds() {
             .expect_err("oversize Gemini SSE line must be rejected");
     assert!(matches!(
         err_line,
-        GoogleError::MalformedResponse(ref m) if m.contains("line length")
+        GoogleError::MalformedResponse(ref message) if message.contains("line length")
     ));
 
     let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
@@ -1287,7 +1271,7 @@ async fn test_7_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         .expect_err("oversize Gemini SSE body must be rejected");
     assert!(matches!(
         err_body,
-        GoogleError::MalformedResponse(ref m) if m.contains("body length")
+        GoogleError::MalformedResponse(ref message) if message.contains("body length")
     ));
 
     // 7D: Mixed CRLF/LF/CR SSE stream parses cleanly without `.replace()` allocations.

@@ -1,4 +1,4 @@
-//! `oms-provider-google` — Google Gemini GenerateContent API Provider for OMS v2
+//! `oms-provider-google` — Google Gemini `GenerateContent` API Provider for OMS v2
 //! (Slot 1, RFC-0001 v5 §§4.4 Slot 1, 5.2, 7 Phase 2, R9–R11, R19, B4).
 //!
 //! # Key Guarantees

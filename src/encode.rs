@@ -91,7 +91,7 @@ impl<'a> EncodeOptions<'a> {
 pub struct EncodedGenerateContentRequest {
     /// Target Gemini REST URL (`:streamGenerateContent?alt=sse` or `:generateContent`).
     pub endpoint_url: String,
-    /// Serialized Gemini GenerateContent JSON request body.
+    /// Serialized Gemini `GenerateContent` JSON request body.
     pub body: Value,
     /// Serialized UTF-8 JSON bytes ready for `HttpBrokerRequest.body`.
     pub body_bytes: Vec<u8>,
@@ -127,8 +127,11 @@ pub fn compute_projection_digest(
     let compat_key = config.compatibility_key();
     let model = effective_model(config, plan);
 
-    let msg_by_id: HashMap<u64, &CanonicalMessage> =
-        plan.messages.iter().map(|m| (m.entry_id, m)).collect();
+    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
+        .messages
+        .iter()
+        .map(|message| (message.entry_id, message))
+        .collect();
 
     let covered_msgs: Vec<Value> = covered_entries
         .iter()
@@ -152,11 +155,11 @@ pub fn compute_projection_digest(
     let tools_fingerprint: Vec<Value> = plan
         .tools
         .iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "tool_id": t.tool_id,
-                "description": t.description,
-                "input_schema_json": t.input_schema_json,
+                "tool_id": tool.tool_id,
+                "description": tool.description,
+                "input_schema_json": tool.input_schema_json,
             })
         })
         .collect();
@@ -164,9 +167,9 @@ pub fn compute_projection_digest(
     let mut prefix_receipts: Vec<&InjectionReceipt> = plan
         .rendered_contributions
         .iter()
-        .filter(|r| {
+        .filter(|receipt| {
             matches!(
-                r.placement,
+                receipt.placement,
                 PromptRegion::SystemInstructions
                     | PromptRegion::ToolDefs
                     | PromptRegion::SessionStartMemory
@@ -174,16 +177,16 @@ pub fn compute_projection_digest(
             )
         })
         .collect();
-    prefix_receipts.sort_by(|a, b| {
+    prefix_receipts.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
@@ -362,7 +365,7 @@ struct ResolvedReplay {
     stripped_foreign_attachments: usize,
 }
 
-/// Encode a frozen [`ProviderRequestPlan`] into a Google Gemini GenerateContent request.
+/// Encode a frozen [`ProviderRequestPlan`] into a Google Gemini `GenerateContent` request.
 pub fn encode_generate_content_request_with_options(
     config: &GoogleGeminiConfig,
     plan: &ProviderRequestPlan,
@@ -373,7 +376,11 @@ pub fn encode_generate_content_request_with_options(
     let model = effective_model(config, plan);
     let endpoint_url = config.endpoint_url_for_model(model);
     let compat_key = config.compatibility_key();
-    let covered_entries: Vec<u64> = plan.messages.iter().map(|m| m.entry_id).collect();
+    let covered_entries: Vec<u64> = plan
+        .messages
+        .iter()
+        .map(|message| message.entry_id)
+        .collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
     // 1. Resolve compatible ReplayAttachments (SignedBlock thoughtSignatures & CorrelationMetadata)
@@ -413,16 +420,18 @@ pub fn encode_generate_content_request_with_options(
         .system_instruction_override
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
     {
         system_parts.push(json!({ "text": sys }));
     }
 
     let mut msg_start_idx = 0usize;
-    while msg_start_idx < plan.messages.len()
-        && plan.messages[msg_start_idx].role == MessageRole::System
+    while let Some(system_msg) = plan
+        .messages
+        .get(msg_start_idx)
+        .filter(|message| message.role == MessageRole::System)
     {
-        let sys_text = extract_plain_text(&plan.messages[msg_start_idx]);
+        let sys_text = extract_plain_text(system_msg);
         if !sys_text.trim().is_empty() {
             system_parts.push(json!({ "text": sys_text }));
         }
@@ -450,8 +459,7 @@ pub fn encode_generate_content_request_with_options(
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>, String)> = Vec::new();
     let mut idx = msg_start_idx;
 
-    while idx < plan.messages.len() {
-        let msg = &plan.messages[idx];
+    while let Some(msg) = plan.messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 let mut parts: Vec<Value> = Vec::new();
@@ -464,7 +472,6 @@ pub fn encode_generate_content_request_with_options(
                                 parts.push(json!({ "text": text }));
                             }
                         }
-                        ContentBlock::Reasoning { .. } => {}
                         ContentBlock::ImageRef {
                             blob_ref,
                             media_type,
@@ -491,7 +498,7 @@ pub fn encode_generate_content_request_with_options(
                         ContentBlock::ToolResult(res) => {
                             inline_results.push(res);
                         }
-                        ContentBlock::ToolCall(_) => {}
+                        ContentBlock::Reasoning { .. } | ContentBlock::ToolCall(_) => {}
                     }
                 }
 
@@ -523,8 +530,7 @@ pub fn encode_generate_content_request_with_options(
                 let signed_records = resolved_replay
                     .signed_parts_by_msg_idx
                     .get(&idx)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                    .map_or(&[][..], Vec::as_slice);
 
                 let parts = encode_model_parts(msg, signed_records)?;
                 if !parts.is_empty() {
@@ -541,8 +547,12 @@ pub fn encode_generate_content_request_with_options(
                 // Gemini requires all parallel functionResponse parts of one model turn to live
                 // inside a SINGLE contiguous `user` turn ordered canonically matching `functionCall`s!
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while idx < plan.messages.len() && plan.messages[idx].role == MessageRole::Tool {
-                    for block in &plan.messages[idx].content {
+                while let Some(tool_msg) = plan
+                    .messages
+                    .get(idx)
+                    .filter(|message| message.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
                         if let ContentBlock::ToolResult(res) = block {
                             grouped_results.push(res);
                         }
@@ -597,7 +607,8 @@ pub fn encode_generate_content_request_with_options(
     }
 
     let body_val = Value::Object(body);
-    let body_bytes = serde_json::to_vec(&body_val).map_err(|e| GoogleError::Json(e.to_string()))?;
+    let body_bytes =
+        serde_json::to_vec(&body_val).map_err(|error| GoogleError::Json(error.to_string()))?;
 
     Ok(EncodedGenerateContentRequest {
         endpoint_url,
@@ -610,6 +621,10 @@ pub fn encode_generate_content_request_with_options(
     })
 }
 
+#[expect(
+    clippy::match_same_arms,
+    reason = "the reasoning arm records that unsigned thoughts are never sent as plain text"
+)]
 fn encode_model_parts(
     msg: &CanonicalMessage,
     signed_records: &[GoogleSignedPartRecord],
@@ -619,20 +634,20 @@ fn encode_model_parts(
     // Partition signed records by part kind while preserving their exact part_index order.
     let mut thought_records: Vec<&GoogleSignedPartRecord> = signed_records
         .iter()
-        .filter(|r| r.kind == GoogleSignedPartKind::Thought)
+        .filter(|record| record.kind == GoogleSignedPartKind::Thought)
         .collect();
-    thought_records.sort_by_key(|r| r.part_index);
+    thought_records.sort_by_key(|record| record.part_index);
 
     let mut text_sigs: Vec<&GoogleSignedPartRecord> = signed_records
         .iter()
-        .filter(|r| r.kind == GoogleSignedPartKind::Text)
+        .filter(|record| record.kind == GoogleSignedPartKind::Text)
         .collect();
-    text_sigs.sort_by_key(|r| r.part_index);
+    text_sigs.sort_by_key(|record| record.part_index);
     let mut text_sig_cursor = 0usize;
 
     let fc_records: Vec<&GoogleSignedPartRecord> = signed_records
         .iter()
-        .filter(|r| r.kind == GoogleSignedPartKind::FunctionCall)
+        .filter(|record| record.kind == GoogleSignedPartKind::FunctionCall)
         .collect();
     let mut used_fc_records: HashSet<usize> = HashSet::new();
 
@@ -657,7 +672,7 @@ fn encode_model_parts(
                 let mut obj = Map::new();
                 obj.insert("text".to_owned(), Value::String(text.clone()));
                 if let Some(rec) = text_sigs.get(text_sig_cursor) {
-                    if rec.text.as_deref().is_none_or(|t| !t.is_empty()) {
+                    if rec.text.as_deref().is_none_or(|signed| !signed.is_empty()) {
                         obj.insert(
                             "thoughtSignature".to_owned(),
                             Value::String(rec.thought_signature.clone()),
@@ -667,7 +682,9 @@ fn encode_model_parts(
                 }
                 parts.push(Value::Object(obj));
             }
-            ContentBlock::Text { .. } => {}
+            ContentBlock::Text { .. }
+            | ContentBlock::ImageRef { .. }
+            | ContentBlock::ToolResult(_) => {}
             ContentBlock::Reasoning { .. } => {
                 // Compatible signed thought parts are emitted verbatim from the verified
                 // SignedBlock ReplayAttachment above. Foreign or unsigned reasoning is never
@@ -695,7 +712,6 @@ fn encode_model_parts(
                     "text": format!("[redacted: {reason}]"),
                 }));
             }
-            ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
         }
     }
 
@@ -826,7 +842,7 @@ fn resolve_replay_attachments(
         .messages
         .iter()
         .enumerate()
-        .map(|(i, m)| (m.entry_id, i))
+        .map(|(index, message)| (message.entry_id, index))
         .collect();
 
     for att in &plan.replay_attachments {
@@ -844,9 +860,9 @@ fn resolve_replay_attachments(
                     continue;
                 };
                 let payload: GoogleSignedBlocksPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|e| {
+                    .map_err(|error| {
                         GoogleError::ReplayIntegrityError(format!(
-                            "failed to decode SignedBlock payload {}: {e}",
+                            "failed to decode SignedBlock payload {}: {error}",
                             att.payload_ref
                         ))
                     })?;
@@ -871,9 +887,9 @@ fn resolve_replay_attachments(
                     continue;
                 };
                 let payload: GoogleCorrelationPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|e| {
+                    .map_err(|error| {
                         GoogleError::ReplayIntegrityError(format!(
-                            "failed to decode CorrelationMetadata payload {}: {e}",
+                            "failed to decode CorrelationMetadata payload {}: {error}",
                             att.payload_ref
                         ))
                     })?;
@@ -901,14 +917,17 @@ fn find_target_assistant_index(
 ) -> Option<usize> {
     for entry_id in covered_entries.iter().rev() {
         if let Some(&idx) = entry_to_index.get(entry_id) {
-            if messages[idx].role == MessageRole::Assistant {
+            if messages
+                .get(idx)
+                .is_some_and(|message| message.role == MessageRole::Assistant)
+            {
                 return Some(idx);
             }
         }
     }
     if let Some(idx) = messages
         .iter()
-        .rposition(|m| m.role == MessageRole::Assistant && m.turn_id == turn_id)
+        .rposition(|message| message.role == MessageRole::Assistant && message.turn_id == turn_id)
     {
         return Some(idx);
     }
@@ -957,8 +976,8 @@ fn encode_ordered_function_responses(
             result.tool_name.clone()
         } else if let Some((name, _)) = call_meta {
             name.clone()
-        } else if let Some(c) = corr_meta {
-            c.tool_name.clone()
+        } else if let Some(corr) = corr_meta {
+            corr.tool_name.clone()
         } else {
             return Err(GoogleError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
@@ -979,9 +998,9 @@ fn encode_ordered_function_responses(
             .provider_call_id
             .as_ref()
             .or_else(|| call_meta.and_then(|(_, id)| id.as_ref()))
-            .or_else(|| corr_meta.and_then(|c| c.provider_call_id.as_ref()))
+            .or_else(|| corr_meta.and_then(|corr| corr.provider_call_id.as_ref()))
             .map(|id| id.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty());
+            .filter(|trimmed| !trimmed.is_empty());
 
         // Determine canonical position: preceding model call order first, then recorded CorrelationMetadata ordinal.
         let canonical_pos = expected_call_order
@@ -989,9 +1008,9 @@ fn encode_ordered_function_responses(
             .position(|(exp_logical, exp_native, _)| {
                 *exp_logical == result.logical_call_id
                     || (native_id.is_some()
-                        && exp_native.as_ref().map(|n| n.as_str()) == native_id.as_deref())
+                        && exp_native.as_ref().map(ProviderCallId::as_str) == native_id.as_deref())
             })
-            .or_else(|| corr_meta.map(|c| c.call_ordinal))
+            .or_else(|| corr_meta.map(|corr| corr.call_ordinal))
             .unwrap_or(usize::MAX);
 
         resolved.push((canonical_pos, orig_idx, result, tool_name, native_id));
@@ -1028,16 +1047,16 @@ fn collect_extra_contributions(
     };
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|a, b| {
+    ordered.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
 
