@@ -1910,3 +1910,12 @@ async fn a_reply_that_was_broken_off_is_not_reported_as_complete() {
         assert_eq!(!reply.assistant_content.is_empty(), keeps_text, "{reason}");
     }
 }
+
+#[test]
+fn a_base_url_error_does_not_show_the_url() {
+    let mut config = default_config();
+    config.api_base_url = "user:hunter2@llm.example.com".to_owned();
+    let message = config.validate().unwrap_err().to_string();
+    assert!(message.contains("must start with https://"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+}

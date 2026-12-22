@@ -282,9 +282,10 @@ impl GoogleGeminiConfig {
             ));
         }
         if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(GoogleError::InvalidConfig(format!(
-                "api_base_url `{url}` must start with https:// or http://"
-            )));
+            // The URL is not shown, because it can contain a password or a key.
+            return Err(GoogleError::InvalidConfig(
+                "api_base_url must start with https:// or http://".to_owned(),
+            ));
         }
         if url.contains("key=") {
             return Err(GoogleError::InvalidConfig(
