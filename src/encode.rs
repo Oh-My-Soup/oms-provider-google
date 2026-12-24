@@ -25,7 +25,7 @@ pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{GoogleGeminiConfig, PROVIDER_MODULE_ID},
+    config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
     replay::{
         GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
@@ -267,8 +267,11 @@ pub fn encode_generate_content_request_with_options(
 ) -> Result<EncodedGenerateContentRequest, GoogleError> {
     config.validate()?;
 
+    if !plan.model.trim().is_empty() {
+        let _ = validate_model_id(&plan.model)?;
+    }
     let model = effective_model(config, plan);
-    let endpoint_url = config.endpoint_url_for_model(model);
+    let endpoint_url = config.try_endpoint_url_for_model(model)?;
     let compat_key = config.compatibility_key_for_model(model);
     let covered_entries: Vec<u64> = plan
         .messages

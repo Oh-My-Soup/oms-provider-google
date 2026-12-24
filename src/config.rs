@@ -10,6 +10,7 @@ pub use oms_sdk::{
     SystemClock,
 };
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::error::GoogleError;
 
@@ -33,6 +34,15 @@ pub const DEFAULT_ENCODING_REV: &str = "gemini-v1";
 
 /// Default for [`GoogleGeminiConfig::timeout_ms`].
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// Maximum length in bytes of a bare Gemini model identifier (excluding an optional leading
+/// `"models/"` prefix).
+pub const MAX_MODEL_ID_LEN: usize = 128;
+
+/// Maximum length in bytes of [`GoogleGeminiConfig::api_base_url`].
+pub const MAX_API_BASE_URL_LEN: usize = 4_096;
+
+const MAX_ENDPOINT_URL_LEN: usize = MAX_API_BASE_URL_LEN + MAX_MODEL_ID_LEN + 64;
 
 /// Brokered authentication header convention for Google Gemini endpoints.
 ///
@@ -256,48 +266,29 @@ impl GoogleGeminiConfig {
         self
     }
 
+    /// Build and strictly validate the exact Gemini `GenerateContent` HTTP endpoint URL for `model`.
+    ///
+    /// Never embeds API keys or OAuth tokens in query parameters; credentials flow exclusively via
+    /// [`oms_contracts::HttpBrokerRequest::credential_header`].
+    pub fn try_endpoint_url_for_model(&self, model: &str) -> Result<String, GoogleError> {
+        resolve_google_endpoint_for_model(self, model)
+    }
+
     /// Resolve the exact Gemini `GenerateContent` HTTP endpoint URL for `model`.
+    ///
+    /// Returns an empty string if `self.api_base_url` or `model` fails validation; prefer
+    /// [`Self::try_endpoint_url_for_model`] when handling untrusted configuration or per-request
+    /// model overrides.
     ///
     /// Never embeds API keys in query parameters; credentials flow exclusively via
     /// [`oms_contracts::HttpBrokerRequest::credential_header`].
     pub fn endpoint_url_for_model(&self, model: &str) -> String {
-        let base = self.api_base_url.trim().trim_end_matches('/');
-        if base.contains(":streamGenerateContent") || base.contains(":generateContent") {
-            return base.to_owned();
-        }
-        let normalized_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
-        if self.stream {
-            format!("{base}/models/{normalized_model}:streamGenerateContent?alt=sse")
-        } else {
-            format!("{base}/models/{normalized_model}:generateContent")
-        }
+        self.try_endpoint_url_for_model(model).unwrap_or_default()
     }
 
-    /// Validate structural and security invariants of this configuration.
+    /// Validate structural and security invariants of this configuration fail-closed.
     pub fn validate(&self) -> Result<(), GoogleError> {
-        let url = self.api_base_url.trim();
-        if url.is_empty() {
-            return Err(GoogleError::InvalidConfig(
-                "api_base_url must not be empty".to_owned(),
-            ));
-        }
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            // The URL is not shown, because it can contain a password or a key.
-            return Err(GoogleError::InvalidConfig(
-                "api_base_url must start with https:// or http://".to_owned(),
-            ));
-        }
-        if url.contains("key=") {
-            return Err(GoogleError::InvalidConfig(
-                "api_base_url must NOT embed raw API keys in query parameters; use SecretHandleId"
-                    .to_owned(),
-            ));
-        }
-        if self.model.trim().is_empty() {
-            return Err(GoogleError::InvalidConfig(
-                "model must not be empty".to_owned(),
-            ));
-        }
+        let _ = self.try_endpoint_url_for_model(&self.model)?;
         if self.compat_class.trim().is_empty() {
             return Err(GoogleError::InvalidConfig(
                 "compat_class must not be empty".to_owned(),
@@ -359,4 +350,317 @@ pub fn model_family(model: &str) -> String {
         .filter(|(_, suffix)| *suffix == "latest" || is_version(suffix))
         .map_or(name, |(family, _)| family)
         .to_owned()
+}
+
+/// Strictly validate a Google Gemini model identifier fail-closed (RFC-0001 R19).
+///
+/// Accepts either a bare model identifier (e.g. `"gemini-2.5-pro"`) or a single `"models/"`
+/// resource prefix (e.g. `"models/gemini-2.5-pro-001"`), returning the validated bare model
+/// identifier without the `"models/"` prefix.
+///
+/// Rejects empty or overlong values, whitespace, NUL and ASCII control bytes, path traversal
+/// (`..`, leading/trailing `.`), `/`, `\`, `:`, `?`, `#`, `&`, `%`, and case-insensitive `key=`.
+pub fn validate_model_id(raw: &str) -> Result<&str, GoogleError> {
+    let normalized = raw.strip_prefix("models/").unwrap_or(raw);
+    if normalized.is_empty() || normalized.len() > MAX_MODEL_ID_LEN {
+        return Err(GoogleError::InvalidConfig(format!(
+            "model_id must be 1..={MAX_MODEL_ID_LEN} characters"
+        )));
+    }
+    if raw.chars().any(char::is_whitespace) || raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(GoogleError::InvalidConfig(
+            "model_id must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    reject_forbidden_model_patterns(normalized)?;
+    if normalized.starts_with('.') || normalized.ends_with('.') {
+        return Err(GoogleError::InvalidConfig(
+            "model_id must not start or end with '.'".to_owned(),
+        ));
+    }
+    if !normalized
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(GoogleError::InvalidConfig(
+            "model_id contains invalid characters".to_owned(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Resolve and strictly validate the exact Google Gemini `GenerateContent` HTTP endpoint URL
+/// (RFC-0001 R19).
+///
+/// Uses `model_override` when non-empty, falling back to `config.model`. Parses both
+/// `config.api_base_url` and the assembled endpoint URL with `url::Url` and fails closed on
+/// RPC action/path/query/fragment injection, embedded userinfo, path traversal, or credential
+/// query parameters.
+pub fn resolve_google_endpoint(
+    config: &GoogleGeminiConfig,
+    model_override: Option<&str>,
+) -> Result<String, GoogleError> {
+    let chosen_model = match model_override {
+        Some(name) if !name.is_empty() => name,
+        _ => config.model.as_str(),
+    };
+    resolve_google_endpoint_for_model(config, chosen_model)
+}
+
+pub(crate) fn validate_resolved_endpoint_url(raw_url: &str) -> Result<(), GoogleError> {
+    let parsed = parse_and_validate_raw_url(raw_url, MAX_ENDPOINT_URL_LEN, "endpoint_url")?;
+    validate_complete_endpoint_path(parsed.path())?;
+    Ok(())
+}
+
+fn resolve_google_endpoint_for_model(
+    config: &GoogleGeminiConfig,
+    model: &str,
+) -> Result<String, GoogleError> {
+    let (base_url, is_complete_endpoint) = parse_and_validate_api_base_url(&config.api_base_url)?;
+    let normalized_model = validate_model_id(model)?;
+
+    if is_complete_endpoint {
+        return Ok(base_url.to_string());
+    }
+
+    let base_trimmed = config.api_base_url.trim().trim_end_matches('/');
+    let action_suffix = if config.stream {
+        ":streamGenerateContent?alt=sse"
+    } else {
+        ":generateContent"
+    };
+    let expected_action_path_suffix = if config.stream {
+        ":streamGenerateContent"
+    } else {
+        ":generateContent"
+    };
+
+    let full = format!("{base_trimmed}/models/{normalized_model}{action_suffix}");
+    let assembled = Url::parse(&full).map_err(|error| {
+        GoogleError::InvalidConfig(format!(
+            "failed to build Google Gemini endpoint URL: {error}"
+        ))
+    })?;
+
+    validate_parsed_url_common(&assembled, "resolved Google Gemini endpoint URL")?;
+    if assembled.origin() != base_url.origin() {
+        return Err(GoogleError::InvalidConfig(
+            "resolved Google Gemini endpoint URL changed origin".to_owned(),
+        ));
+    }
+    let expected_path = format!(
+        "{}/models/{normalized_model}{expected_action_path_suffix}",
+        base_url.path().trim_end_matches('/')
+    );
+    if assembled.path() != expected_path {
+        return Err(GoogleError::InvalidConfig(
+            "resolved Google Gemini endpoint URL path did not match expected model endpoint"
+                .to_owned(),
+        ));
+    }
+    if config.stream {
+        if assembled.query() != Some("alt=sse") {
+            return Err(GoogleError::InvalidConfig(
+                "resolved streaming Google Gemini endpoint URL contained unexpected query parameters"
+                    .to_owned(),
+            ));
+        }
+    } else if assembled.query().is_some() {
+        return Err(GoogleError::InvalidConfig(
+            "resolved non-streaming Google Gemini endpoint URL contained unexpected query parameters"
+                .to_owned(),
+        ));
+    }
+
+    Ok(assembled.to_string())
+}
+
+fn parse_and_validate_api_base_url(raw_base: &str) -> Result<(Url, bool), GoogleError> {
+    let parsed = parse_and_validate_raw_url(raw_base, MAX_API_BASE_URL_LEN, "api_base_url")?;
+
+    let is_complete_endpoint = is_complete_endpoint_path(parsed.path());
+    if is_complete_endpoint {
+        validate_complete_endpoint_path(parsed.path())?;
+    } else if parsed.query().is_some() {
+        return Err(GoogleError::InvalidConfig(
+            "api_base_url must NOT contain query parameters unless targeting a complete GenerateContent endpoint; use SecretHandleId"
+                .to_owned(),
+        ));
+    }
+
+    Ok((parsed, is_complete_endpoint))
+}
+
+fn parse_and_validate_raw_url(
+    raw_url: &str,
+    max_len: usize,
+    context: &str,
+) -> Result<Url, GoogleError> {
+    if raw_url.len() > max_len {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must be at most {max_len} bytes"
+        )));
+    }
+    // The URL is not shown in errors, because it can contain a password or a key.
+    if raw_url.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must not contain control characters"
+        )));
+    }
+    let raw = raw_url.trim();
+    if raw.is_empty() {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must not be empty"
+        )));
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must not contain whitespace"
+        )));
+    }
+    if !(raw.starts_with("https://") || raw.starts_with("http://")) {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must start with https:// or http://"
+        )));
+    }
+
+    reject_raw_url_structure_hazards(raw, context)?;
+
+    let parsed = Url::parse(raw)
+        .map_err(|error| GoogleError::InvalidConfig(format!("invalid {context}: {error}")))?;
+    validate_parsed_url_common(&parsed, context)?;
+    Ok(parsed)
+}
+
+fn reject_forbidden_model_patterns(normalized: &str) -> Result<(), GoogleError> {
+    let lower = normalized.to_ascii_lowercase();
+    if normalized.contains("..")
+        || normalized.contains('/')
+        || normalized.contains('\\')
+        || normalized.contains(':')
+        || normalized.contains('?')
+        || normalized.contains('#')
+        || normalized.contains('&')
+        || normalized.contains('%')
+        || normalized.bytes().any(|byte| byte == 0)
+        || lower.contains("key=")
+    {
+        return Err(GoogleError::InvalidConfig(
+            "model_id contains forbidden path, query, fragment, or RPC action characters"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_raw_url_structure_hazards(raw: &str, context: &str) -> Result<(), GoogleError> {
+    if let Some((_, after_scheme)) = raw.split_once("://") {
+        let before_query_or_frag = after_scheme.split(['?', '#']).next().unwrap_or("");
+        if before_query_or_frag.contains('\\') {
+            return Err(GoogleError::InvalidConfig(format!(
+                "{context} must not contain backslashes"
+            )));
+        }
+        let (raw_authority, raw_path) = before_query_or_frag
+            .split_once('/')
+            .map_or((before_query_or_frag, ""), |(authority, path)| {
+                (authority, path)
+            });
+        if raw_authority.contains('@') {
+            return Err(GoogleError::InvalidConfig(format!(
+                "{context} must not contain embedded userinfo (user:pass@host)"
+            )));
+        }
+        if has_path_traversal(raw_path) {
+            return Err(GoogleError::InvalidConfig(format!(
+                "{context} path must not contain traversal segments"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_parsed_url_common(url: &Url, context: &str) -> Result<(), GoogleError> {
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must start with https:// or http://"
+        )));
+    }
+    if url.host_str().is_none() {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must include a valid host"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must not contain embedded userinfo (user:pass@host)"
+        )));
+    }
+    if url.fragment().is_some() {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must not contain a fragment"
+        )));
+    }
+    if has_path_traversal(url.path()) {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} path must not contain traversal segments"
+        )));
+    }
+    reject_credential_query_params(url, context)?;
+    Ok(())
+}
+
+fn has_path_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.split('/')
+        .any(|segment| segment == ".." || segment == ".")
+        || path.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+}
+
+fn is_complete_endpoint_path(path: &str) -> bool {
+    path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent")
+}
+
+fn validate_complete_endpoint_path(path: &str) -> Result<(), GoogleError> {
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    let model_segment = last_segment
+        .strip_suffix(":streamGenerateContent")
+        .or_else(|| last_segment.strip_suffix(":generateContent"))
+        .ok_or_else(|| {
+            GoogleError::InvalidConfig(
+                "complete Google Gemini endpoint URL must end with :streamGenerateContent or :generateContent"
+                    .to_owned(),
+            )
+        })?;
+    let _ = validate_model_id(model_segment)?;
+    Ok(())
+}
+
+fn reject_credential_query_params(url: &Url, context: &str) -> Result<(), GoogleError> {
+    let Some(raw_query) = url.query() else {
+        return Ok(());
+    };
+    for part in raw_query.split(';') {
+        for (name, _) in url::form_urlencoded::parse(part.as_bytes()) {
+            let lower = name.trim().to_ascii_lowercase();
+            if is_credential_query_param(&lower) {
+                return Err(GoogleError::InvalidConfig(format!(
+                    "{context} must NOT embed credential query parameter `{lower}`; use SecretHandleId"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_credential_query_param(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "key" | "api_key" | "api-key" | "apikey" | "access_token" | "access-token" | "token"
+    )
 }

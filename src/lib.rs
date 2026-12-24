@@ -34,8 +34,9 @@ pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_ENCODING_REV,
     DEFAULT_GOOGLE_API_BASE_URL, DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock,
     GOOGLE_GEMINI_API_FAMILY, GoogleAuthMode, GoogleGeminiConfig, GoogleThinkingConfig,
-    GoogleThinkingLevel, LogicalCallIdAllocator, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    StaticEpochProvider, SystemClock, model_family,
+    GoogleThinkingLevel, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_MODEL_ID_LEN,
+    PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock, model_family,
+    resolve_google_endpoint, validate_model_id,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedGenerateContentRequest,

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::{
         Clock, EpochProvider, GoogleGeminiConfig, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock,
+        StaticEpochProvider, SystemClock, validate_resolved_endpoint_url,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, effective_model,
@@ -112,6 +112,7 @@ impl GoogleGeminiProvider {
         &self,
         encoded: &EncodedGenerateContentRequest,
     ) -> Result<HttpBrokerRequest, GoogleError> {
+        validate_resolved_endpoint_url(&encoded.endpoint_url)?;
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
         headers.insert(

@@ -24,10 +24,10 @@ use oms_provider_google::{
     AtomicEpochProvider, DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions, EpochSnapshot, FixedClock,
     GOOGLE_GEMINI_API_FAMILY, GoogleAuthMode, GoogleError, GoogleGeminiConfig,
     GoogleGeminiProvider, GoogleThinkingConfig, GoogleThinkingLevel, InMemoryContributionResolver,
-    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES,
-    MalformedCorrelationKind, PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore,
-    encode_generate_content_request_with_options, encode_tool_outcome,
-    parse_generate_content_stream,
+    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_MODEL_ID_LEN,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, PROVIDER_MODULE_ID,
+    ParseContext, ReplayPayloadStore, encode_generate_content_request_with_options,
+    encode_tool_outcome, parse_generate_content_stream, resolve_google_endpoint, validate_model_id,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::{Value, json};
@@ -1918,4 +1918,342 @@ fn a_base_url_error_does_not_show_the_url() {
     let message = config.validate().unwrap_err().to_string();
     assert!(message.contains("must start with https://"), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
+}
+
+#[tokio::test]
+async fn malicious_model_ids_cannot_inject_rpc_actions_paths_queries_or_fragments() {
+    let config = default_config();
+    let base_messages = vec![first_message()];
+
+    // First prove valid bare, `models/`-prefixed, and fallback empty plan models succeed (CS-53).
+    for (model, expected_suffix) in [
+        (
+            "gemini-2.5-pro",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+        (
+            "models/gemini-2.5-pro-001",
+            "/v1beta/models/gemini-2.5-pro-001:streamGenerateContent?alt=sse",
+        ),
+        (
+            "",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+    ] {
+        let mut plan = base_plan(1, base_messages.clone(), Vec::new());
+        model.clone_into(&mut plan.model);
+        let encoded =
+            encode_generate_content_request_with_options(&config, &plan, &EncodeOptions::new())
+                .unwrap_or_else(|err| panic!("valid model `{model}` must encode: {err}"));
+        assert!(
+            encoded.endpoint_url.ends_with(expected_suffix),
+            "unexpected endpoint URL for `{model}`: {}",
+            encoded.endpoint_url
+        );
+    }
+
+    assert_eq!(validate_model_id("gemini-2.5-pro"), Ok("gemini-2.5-pro"));
+    assert_eq!(
+        validate_model_id("models/gemini-2.5-pro-001"),
+        Ok("gemini-2.5-pro-001")
+    );
+    assert_eq!(
+        resolve_google_endpoint(&config, None).unwrap(),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        resolve_google_endpoint(&config, Some("models/gemini-2.5-pro-001")).unwrap(),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro-001:streamGenerateContent?alt=sse"
+    );
+
+    let overlong = "g".repeat(MAX_MODEL_ID_LEN + 1);
+    let malicious_models: Vec<(&str, Option<&str>)> = vec![
+        ("gemini-2.5-pro:batchGenerateContent#", None),
+        ("gemini-2.5-pro?uploadType=media#", None),
+        (
+            "gemini-2.5-pro?KEY=AIzaModelSecretValue#",
+            Some("AIzaModelSecretValue"),
+        ),
+        ("models/", None),
+        ("models/models/gemini-2.5-pro", None),
+        ("../files", None),
+        ("models/../files", None),
+        ("gemini-2.5-pro\\..\\files", None),
+        ("gemini-2.5-pro%3abatchGenerateContent", None),
+        ("gemini-2.5-pro&alt=json", None),
+        ("gemini-2.5-pro#frag", None),
+        ("gemini 2.5 pro", None),
+        ("gemini-2.5-pro\r\n", None),
+        ("gemini-2.5-pro\0", None),
+        (".gemini-2.5-pro", None),
+        ("gemini-2.5-pro.", None),
+        ("gemini..pro", None),
+        (overlong.as_str(), None),
+    ];
+
+    let broker = Arc::new(MockHttpBroker::new(Vec::new()));
+    let provider = GoogleGeminiProvider::new(config.clone(), broker.clone()).unwrap();
+
+    for (bad_model, secret_marker) in malicious_models {
+        assert!(
+            matches!(
+                validate_model_id(bad_model),
+                Err(GoogleError::InvalidConfig(_))
+            ),
+            "validate_model_id `{bad_model:?}` MUST fail"
+        );
+        assert!(
+            matches!(
+                config.try_endpoint_url_for_model(bad_model),
+                Err(GoogleError::InvalidConfig(_))
+            ),
+            "try_endpoint_url_for_model `{bad_model:?}` MUST fail"
+        );
+        assert!(
+            matches!(
+                resolve_google_endpoint(&config, Some(bad_model)),
+                Err(GoogleError::InvalidConfig(_))
+            ),
+            "resolve_google_endpoint `{bad_model:?}` MUST fail"
+        );
+        assert_eq!(
+            config.endpoint_url_for_model(bad_model),
+            "",
+            "legacy endpoint_url_for_model `{bad_model:?}` MUST fail closed to empty string"
+        );
+
+        // 1. Config-level validation rejects the malicious model.
+        let mut bad_cfg = config.clone();
+        bad_model.clone_into(&mut bad_cfg.model);
+        let cfg_err = bad_cfg
+            .validate()
+            .expect_err(&format!("config.model `{bad_model:?}` MUST be rejected"));
+        assert!(
+            matches!(cfg_err, GoogleError::InvalidConfig(_)),
+            "expected InvalidConfig for config.model `{bad_model:?}`, got {cfg_err:?}"
+        );
+        if let Some(secret) = secret_marker {
+            assert!(
+                !cfg_err.to_string().contains(secret),
+                "config error leaked secret marker: {cfg_err}"
+            );
+        }
+
+        // 2. Per-request plan.model override is also rejected before encoding or hitting broker.
+        let mut plan = base_plan(1, base_messages.clone(), Vec::new());
+        bad_model.clone_into(&mut plan.model);
+        let enc_err =
+            encode_generate_content_request_with_options(&config, &plan, &EncodeOptions::new())
+                .expect_err(&format!("plan.model `{bad_model:?}` MUST be rejected"));
+        assert!(
+            matches!(enc_err, GoogleError::InvalidConfig(_)),
+            "expected InvalidConfig for plan.model `{bad_model:?}`, got {enc_err:?}"
+        );
+        if let Some(secret) = secret_marker {
+            assert!(
+                !enc_err.to_string().contains(secret),
+                "encode error leaked secret marker: {enc_err}"
+            );
+        }
+
+        // 3. End-to-end provider call fails closed BEFORE calling HttpCredentialBroker.
+        let (tx, _rx) = mpsc::channel(4);
+        let turn_err = provider
+            .stream_turn_typed(plan, tx)
+            .await
+            .expect_err(&format!(
+                "stream_turn_typed with plan.model `{bad_model:?}` MUST fail closed"
+            ));
+        assert!(
+            matches!(turn_err, GoogleError::InvalidConfig(_)),
+            "expected InvalidConfig from stream_turn_typed for `{bad_model:?}`, got {turn_err:?}"
+        );
+    }
+
+    assert!(
+        broker.captured().is_empty(),
+        "broker MUST NOT receive any request when model validation fails"
+    );
+
+    // Defense-in-depth: build_http_request rejects a tampered endpoint_url as well.
+    let mut tampered = encode_generate_content_request_with_options(
+        &config,
+        &base_plan(1, base_messages, Vec::new()),
+        &EncodeOptions::new(),
+    )
+    .unwrap();
+    tampered.endpoint_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:batchGenerateContent#".to_owned();
+    assert!(matches!(
+        provider.build_http_request(&tampered),
+        Err(GoogleError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_traversal() {
+    let plan = base_plan(1, vec![first_message()], Vec::new());
+
+    // First prove valid base URLs and complete GenerateContent endpoints succeed (CS-53).
+    for (valid_url, expected_endpoint) in [
+        (
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+        (
+            "https://gateway.example/gemini/v1beta/",
+            "https://gateway.example/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+        (
+            "https://gateway.example",
+            "https://gateway.example/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+        ),
+    ] {
+        let mut cfg = default_config();
+        valid_url.clone_into(&mut cfg.api_base_url);
+        cfg.validate()
+            .unwrap_or_else(|err| panic!("valid api_base_url `{valid_url}` must validate: {err}"));
+        let encoded =
+            encode_generate_content_request_with_options(&cfg, &plan, &EncodeOptions::new())
+                .unwrap_or_else(|err| {
+                    panic!("valid api_base_url `{valid_url}` must encode: {err}")
+                });
+        assert_eq!(encoded.endpoint_url, expected_endpoint);
+    }
+
+    let overlong_url = format!(
+        "https://generativelanguage.googleapis.com/{}",
+        "a".repeat(MAX_API_BASE_URL_LEN)
+    );
+    let invalid_urls: Vec<(&str, Option<&str>)> = vec![
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?KEY=AIzaSecretUpper",
+            Some("AIzaSecretUpper"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&Key=AIzaSecretMixed",
+            Some("AIzaSecretMixed"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?access_token=ya29.secret_tok",
+            Some("ya29.secret_tok"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?ACCESS_TOKEN=ya29.secret_upper",
+            Some("ya29.secret_upper"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?token=secret_tok_value",
+            Some("secret_tok_value"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?api_key=secret_apikey_1",
+            Some("secret_apikey_1"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?api-key=secret_apikey_2",
+            Some("secret_apikey_2"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?apikey=secret_apikey_3",
+            Some("secret_apikey_3"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?%6b%65%79=AIzaPercentEncoded",
+            Some("AIzaPercentEncoded"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse;KEY=AIzaSemicolonSecret",
+            Some("AIzaSemicolonSecret"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?%20key=AIzaSpaceSecret",
+            Some("AIzaSpaceSecret"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta?KEY=AIzaBaseSecret",
+            Some("AIzaBaseSecret"),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta?alt=sse",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/files?x=:generateContent",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta#frag",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#frag",
+            None,
+        ),
+        (
+            "https://user:hunter2secret@generativelanguage.googleapis.com/v1beta",
+            Some("hunter2secret"),
+        ),
+        ("https://@generativelanguage.googleapis.com/v1beta", None),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/../v1",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/%2e%2e/v1",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/%2fadmin",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/%5cadmin",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta\\..\\v1",
+            None,
+        ),
+        (
+            "https://evil.example\\@generativelanguage.googleapis.com/v1beta",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/:streamGenerateContent",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:batchGenerateContent:streamGenerateContent",
+            None,
+        ),
+        ("https://", None),
+        ("https://generativelanguage.googleapis.com/v1beta\r\n", None),
+        (overlong_url.as_str(), None),
+    ];
+
+    for (bad_url, secret_marker) in invalid_urls {
+        let mut cfg = default_config();
+        bad_url.clone_into(&mut cfg.api_base_url);
+        let err = cfg
+            .validate()
+            .expect_err(&format!("api_base_url `{bad_url}` MUST be rejected"));
+        assert!(
+            matches!(err, GoogleError::InvalidConfig(_)),
+            "expected InvalidConfig for api_base_url `{bad_url}`, got {err:?}"
+        );
+        if let Some(secret) = secret_marker {
+            assert!(
+                !err.to_string().contains(secret),
+                "api_base_url error leaked secret marker: {err}"
+            );
+        }
+    }
 }
