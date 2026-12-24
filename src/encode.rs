@@ -34,7 +34,10 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::options::{build_generation_config, encode_image_ref_part, encode_service_tier};
+use self::options::{
+    build_generation_config, encode_image_ref_part, encode_service_tier,
+    encode_tool_outcome_with_images, format_completed_tool_response,
+};
 use crate::{
     config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
@@ -154,6 +157,11 @@ pub fn encode_function_declaration(desc: &ToolDescriptor) -> Value {
 
 /// Encode a canonical [`ToolOutcome`] into Gemini's `functionResponse.response` object
 /// (`{"output": ...}` on success, `{"error": "<non-empty>"}` on error/denial/cancel/unknown).
+///
+/// When encoding full `GenerateContent` requests via
+/// [`encode_generate_content_request_with_options`], [`ContentBlock::ImageRef`] blocks inside
+/// [`ToolOutcome::Completed`] are resolved fail-closed into native Gemini `inlineData` parts
+/// rather than formatted as placeholder text.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> Value {
     match outcome {
         ToolOutcome::Completed { output } => {
@@ -183,26 +191,7 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> Value {
                     | ContentBlock::ToolResult(_) => {}
                 }
             }
-            let joined = text_segments.join("\n");
-            let text_value = if !joined.trim().is_empty() {
-                joined
-            } else if !output.details_json.is_null() {
-                serde_json::to_string(&output.details_json).unwrap_or_else(|_| "{}".to_owned())
-            } else if output.is_error {
-                "tool execution failed".to_owned()
-            } else {
-                String::new()
-            };
-            if output.is_error {
-                let non_empty = if text_value.trim().is_empty() {
-                    "tool execution failed".to_owned()
-                } else {
-                    text_value
-                };
-                json!({ "error": non_empty })
-            } else {
-                json!({ "output": text_value })
-            }
+            format_completed_tool_response(&text_segments, &output.details_json, output.is_error)
         }
         ToolOutcome::Failed {
             error_code,
@@ -445,6 +434,7 @@ pub fn encode_generate_content_request_with_options(
                         &call_meta_by_logical,
                         &resolved_replay.correlations_by_logical,
                         &expected_call_order,
+                        options.image_resolver,
                     )?;
                     resp_parts.extend(parts);
                     contents.push(json!({
@@ -502,6 +492,7 @@ pub fn encode_generate_content_request_with_options(
                     &call_meta_by_logical,
                     &resolved_replay.correlations_by_logical,
                     &expected_call_order,
+                    options.image_resolver,
                 )?;
                 if !resp_parts.is_empty() {
                     contents.push(json!({
@@ -829,6 +820,7 @@ fn encode_ordered_function_responses(
     call_meta_by_logical: &HashMap<LogicalCallId, (String, Option<ProviderCallId>)>,
     correlations_by_logical: &HashMap<LogicalCallId, GoogleCallCorrelation>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>, String)],
+    image_resolver: Option<&dyn ImagePayloadResolver>,
 ) -> Result<Vec<Value>, GoogleError> {
     let mut resolved: Vec<(usize, usize, &ToolResultBlock, String, Option<String>)> =
         Vec::with_capacity(results.len());
@@ -885,19 +877,24 @@ fn encode_ordered_function_responses(
 
     let mut emitted_logical: HashSet<LogicalCallId> = HashSet::new();
     let mut parts: Vec<Value> = Vec::with_capacity(resolved.len());
+    let mut trailing_image_parts: Vec<Value> = Vec::new();
 
     for (_pos, _orig_idx, result, tool_name, native_id) in resolved {
         if !emitted_logical.insert(result.logical_call_id) {
             continue;
         }
+        let (response_obj, inline_images) =
+            encode_tool_outcome_with_images(&result.outcome, image_resolver)?;
         let mut fr = Map::new();
         fr.insert("name".to_owned(), Value::String(tool_name));
-        fr.insert("response".to_owned(), encode_tool_outcome(&result.outcome));
+        fr.insert("response".to_owned(), response_obj);
         if let Some(id) = native_id {
             fr.insert("id".to_owned(), Value::String(id));
         }
         parts.push(json!({ "functionResponse": Value::Object(fr) }));
+        trailing_image_parts.extend(inline_images);
     }
 
+    parts.extend(trailing_image_parts);
     Ok(parts)
 }
