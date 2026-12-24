@@ -6,7 +6,10 @@ use oms_provider_support::{
 };
 use tokio::sync::mpsc;
 
-use super::{ParseContext, StreamAccumulator, finalize_turn, process_sse_data};
+use super::{
+    ParseContext, PendingTurnFinalization, StreamAccumulator, prepare_turn_finalization,
+    process_sse_data,
+};
 use crate::{config::LogicalCallIdAllocator, error::GoogleError, replay::ReplayPayloadStore};
 
 /// Parser for a stream that arrives in chunks of any size.
@@ -37,14 +40,19 @@ impl GenerateContentStreamParser {
         Ok(self.done)
     }
 
-    /// Parse a last frame without an end, and finish the turn.
-    pub(crate) async fn finish(
+    /// Whether any observable assistant output delta has already been emitted downstream.
+    pub(crate) const fn emitted_any_delta(&self) -> bool {
+        self.acc.emitted_any_delta
+    }
+
+    /// Parse a last frame without an end, and return deferred terminal events before commit.
+    pub(crate) async fn finish_pending(
         mut self,
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, GoogleError> {
+    ) -> Result<PendingTurnFinalization, GoogleError> {
         if !self.done {
             if let Some(frame) = self.decoder.finish().map_err(utf8_error)? {
                 self.process_frame(&frame, ctx, id_alloc, event_tx).await?;
@@ -61,7 +69,21 @@ impl GenerateContentStreamParser {
                     .to_owned(),
             ));
         }
-        finalize_turn(self.acc, ctx, replay_store, event_tx).await
+        prepare_turn_finalization(self.acc, ctx, replay_store)
+    }
+
+    /// Parse a last frame without an end, and finish the turn.
+    pub(crate) async fn finish(
+        self,
+        ctx: &ParseContext,
+        id_alloc: &LogicalCallIdAllocator,
+        replay_store: Option<&dyn ReplayPayloadStore>,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, GoogleError> {
+        self.finish_pending(ctx, id_alloc, replay_store, event_tx)
+            .await?
+            .commit(event_tx)
+            .await
     }
 
     async fn process_frame(

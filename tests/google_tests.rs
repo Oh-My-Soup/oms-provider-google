@@ -26,7 +26,7 @@ use oms_provider_google::{
     GoogleGeminiProvider, GoogleThinkingConfig, GoogleThinkingLevel, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_MODEL_ID_LEN,
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, PROVIDER_MODULE_ID,
-    ParseContext, ReplayPayloadStore, encode_generate_content_request_with_options,
+    ParseContext, ReplayPayloadStore, RetryPolicy, encode_generate_content_request_with_options,
     encode_tool_outcome, parse_generate_content_stream, resolve_google_endpoint, validate_model_id,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -1026,7 +1026,9 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
         Ok(sse_ok(inband_err_sse)),
         http_503,
     ]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker.clone()).unwrap();
+    let provider = GoogleGeminiProvider::new(default_config(), broker.clone())
+        .unwrap()
+        .with_retry_policy(RetryPolicy::no_retry());
 
     // Turn 1: empty-text thoughtSignature parts captured
     let (tx1, _rx1) = mpsc::channel(32);
@@ -1222,7 +1224,9 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_500_raw]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker).unwrap();
+    let provider = GoogleGeminiProvider::new(default_config(), broker)
+        .unwrap()
+        .with_retry_policy(RetryPolicy::no_retry());
 
     let (tx1, _rx1) = mpsc::channel(8);
     let err1 = provider
@@ -1369,6 +1373,7 @@ fn streaming_provider(
     };
     let provider = GoogleGeminiProvider::new(default_config(), Arc::new(broker))
         .unwrap()
+        .with_retry_policy(RetryPolicy::no_retry())
         .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }

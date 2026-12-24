@@ -17,6 +17,15 @@
 //!   positional id-less Gemini correlation via `ReplayMode::CorrelationMetadata` (never
 //!   fabricating synthetic native IDs), while rejecting missing/empty function names and
 //!   ordering parallel `functionResponse` parts canonically.
+//! - **Bounded Pre-Delta Retry (`R9`, `R13`)**: Retries transient HTTP statuses
+//!   (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` honoring `Retry-After`) and benign empty
+//!   completions strictly before any observable assistant delta is emitted downstream.
+//! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks
+//!   fail-closed via [`oms_provider_support::media::resolve_and_encode_image_ref`] into native
+//!   Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts.
+//! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//!   mapping `SamplingParams` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`)
+//!   into `generationConfig` and `ServiceTier` onto `serviceTier`.
 //! - **Safety / Recitation / Prompt-Block Isolation**: Isolates `SAFETY`, `RECITATION`,
 //!   `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
 //!   `ProviderEvent::RefusalDiagnostic` rather than canonical user-visible replay.
@@ -35,14 +44,15 @@ pub use config::{
     DEFAULT_GOOGLE_API_BASE_URL, DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock,
     GOOGLE_GEMINI_API_FAMILY, GoogleAuthMode, GoogleGeminiConfig, GoogleThinkingConfig,
     GoogleThinkingLevel, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_MODEL_ID_LEN,
-    PROVIDER_MODULE_ID, PROVIDER_VERSION, StaticEpochProvider, SystemClock, model_family,
-    resolve_google_endpoint, validate_model_id,
+    PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock,
+    model_family, resolve_google_endpoint, validate_model_id,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedGenerateContentRequest,
-    InMemoryContributionResolver, compute_projection_digest, effective_model,
-    encode_function_declaration, encode_generate_content_request,
-    encode_generate_content_request_with_options, encode_tool_outcome,
+    ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, EncodedImageBlock,
+    ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
+    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, compute_projection_digest,
+    effective_model, encode_function_declaration, encode_generate_content_request,
+    encode_generate_content_request_with_options, encode_tool_outcome, validate_image_media_type,
 };
 pub use error::{GoogleError, MalformedCorrelationKind};
 pub use parse::{

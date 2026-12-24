@@ -4,8 +4,8 @@ use std::fmt;
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
-    UnresolvedContribution,
+    ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
+    ReplayDigestMismatch, UnresolvedContribution,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -87,6 +87,10 @@ pub enum GoogleError {
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
 
+    /// Inline image validation, payload resolution, digest verification, or wire encoding failed.
+    #[error(transparent)]
+    ImageEncode(#[from] ImageEncodeError),
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -129,6 +133,15 @@ impl From<GoogleError> for SdkError {
             GoogleError::Broker(sdk_err) => sdk_err,
             GoogleError::Contract(contract_err) => Self::Contract(contract_err),
             GoogleError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            GoogleError::ImageEncode(img_err) => match img_err {
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. } => {
+                    Self::InvalidArgument(img_err.to_string())
+                }
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
+            },
             GoogleError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

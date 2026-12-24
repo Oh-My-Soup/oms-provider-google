@@ -2,7 +2,11 @@
 //!
 //! Guarantees:
 //! - Encodes `systemInstruction`, `contents` (`user` / `model` roles), `tools: [{ functionDeclarations }]`,
-//!   and `generationConfig` (`maxOutputTokens`, `thinkingConfig`).
+//!   top-level `serviceTier` (when non-default), and `generationConfig` (`temperature`, `topP`,
+//!   `topK`, `maxOutputTokens`, `stopSequences`, `thinkingConfig`).
+//! - Resolves and encodes canonical [`ContentBlock::ImageRef`] blocks into native Gemini
+//!   `{"inlineData": {"mimeType": ..., "data": ...}}` parts fail-closed via
+//!   [`oms_provider_support::media::resolve_and_encode_image_ref`].
 //! - Preserves verbatim `thoughtSignature` values from compatible `ReplayMode::SignedBlock`
 //!   attachments on `thought`, `text`, and `functionCall` parts without moving, reformatting,
 //!   or downgrading them; cleanly ignores/strips foreign or incompatible signed attachments.
@@ -10,12 +14,18 @@
 //!   `functionResponse` parts ordered strictly in canonical `functionCall` order (supporting
 //!   both explicit `functionCall.id` and positional id-less Gemini correlation!).
 
+mod options;
+
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
-    ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode, ToolCallSpec,
-    ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
+    ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+};
+pub use oms_provider_support::media::{
+    EncodedImageBlock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, validate_image_media_type,
 };
 use oms_provider_support::{
     plain_text, projection_digest, resolve_request_contributions, scrub_error_label,
@@ -24,6 +34,7 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
+use self::options::{build_generation_config, encode_image_ref_part, encode_service_tier};
 use crate::{
     config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
@@ -33,11 +44,14 @@ use crate::{
     },
 };
 
-/// Options controlling Gemini request encoding (contribution lookup & verbatim replay store).
+/// Options controlling Gemini request encoding (contribution lookup, verbatim replay store,
+/// multimodal image payload resolution, and additive [`ModelRequestOptions`]).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    pub model_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -45,6 +59,8 @@ impl<'a> EncodeOptions<'a> {
         Self {
             contribution_resolver: None,
             replay_store: None,
+            image_resolver: None,
+            model_options: None,
         }
     }
 
@@ -58,6 +74,19 @@ impl<'a> EncodeOptions<'a> {
 
     pub const fn with_replay_store(mut self, store: &'a dyn ReplayPayloadStore) -> Self {
         self.replay_store = Some(store);
+        self
+    }
+
+    /// Supply an [`ImagePayloadResolver`] to resolve canonical [`ContentBlock::ImageRef`] blocks
+    /// into native Gemini `inlineData` parts.
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply Wave 0 [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
+    pub const fn with_model_options(mut self, model_options: &'a ModelRequestOptions) -> Self {
+        self.model_options = Some(model_options);
         self
     }
 }
@@ -266,6 +295,9 @@ pub fn encode_generate_content_request_with_options(
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedGenerateContentRequest, GoogleError> {
     config.validate()?;
+    if let Some(model_options) = options.model_options {
+        model_options.validate()?;
+    }
 
     if !plan.model.trim().is_empty() {
         let _ = validate_model_id(&plan.model)?;
@@ -379,9 +411,11 @@ pub fn encode_generate_content_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            parts.push(json!({
-                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
-                            }));
+                            parts.push(encode_image_ref_part(
+                                blob_ref,
+                                media_type,
+                                options.image_resolver,
+                            )?);
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -435,7 +469,7 @@ pub fn encode_generate_content_request_with_options(
                     .get(&idx)
                     .map_or(&[][..], Vec::as_slice);
 
-                let parts = encode_model_parts(msg, signed_records)?;
+                let parts = encode_model_parts(msg, signed_records, options.image_resolver)?;
                 if !parts.is_empty() {
                     contents.push(json!({
                         "role": "model",
@@ -503,10 +537,24 @@ pub fn encode_generate_content_request_with_options(
         );
     }
 
-    if let Some(gen_cfg) = build_generation_config(config) {
+    if let Some(gen_cfg) = build_generation_config(config, options.model_options) {
         body.insert("generationConfig".to_owned(), gen_cfg);
     }
 
+    if let Some(service_tier) = options
+        .model_options
+        .and_then(|model_options| encode_service_tier(model_options.service_tier))
+    {
+        body.insert(
+            "serviceTier".to_owned(),
+            Value::String(service_tier.to_owned()),
+        );
+    }
+
+    // Gemini handles implicit prompt caching automatically and binds explicit caching to
+    // caller-managed `cachedContent` resources rather than per-request cache-retention TTL
+    // wire fields; preserve any configured `cachedContent` resource regardless of
+    // `ModelRequestOptions::cache_retention`.
     if let Some(ref cached) = config.cached_content {
         if !cached.trim().is_empty() {
             body.insert("cachedContent".to_owned(), Value::String(cached.clone()));
@@ -539,6 +587,7 @@ fn user_text(text: &str) -> Value {
 fn encode_model_parts(
     msg: &CanonicalMessage,
     signed_records: &[GoogleSignedPartRecord],
+    image_resolver: Option<&dyn ImagePayloadResolver>,
 ) -> Result<Vec<Value>, GoogleError> {
     let mut signed: Vec<&GoogleSignedPartRecord> = signed_records.iter().collect();
     signed.sort_by_key(|record| record.part_index);
@@ -551,6 +600,10 @@ fn encode_model_parts(
             ContentBlock::ToolCall(spec) if spec.execution_owner == ExecutionOwner::Host => {
                 encode_function_call_part(spec)?
             }
+            ContentBlock::ImageRef {
+                blob_ref,
+                media_type,
+            } => encode_image_ref_part(blob_ref, media_type, image_resolver)?,
             ContentBlock::ArtifactRef {
                 blob_ref,
                 media_type,
@@ -567,7 +620,6 @@ fn encode_model_parts(
             ContentBlock::Reasoning { .. }
             | ContentBlock::Text { .. }
             | ContentBlock::ToolCall(_)
-            | ContentBlock::ImageRef { .. }
             | ContentBlock::ToolResult(_) => continue,
         };
 
@@ -653,35 +705,6 @@ fn encode_function_call_part(spec: &ToolCallSpec) -> Result<Value, GoogleError> 
     }
 
     Ok(json!({ "functionCall": fc }))
-}
-
-fn build_generation_config(config: &GoogleGeminiConfig) -> Option<Value> {
-    let mut cfg = Map::new();
-    if let Some(max_tokens) = config.max_output_tokens {
-        cfg.insert("maxOutputTokens".to_owned(), json!(max_tokens));
-    }
-    if let Some(ref thinking) = config.thinking {
-        let mut tc = Map::new();
-        tc.insert(
-            "includeThoughts".to_owned(),
-            Value::Bool(thinking.include_thoughts),
-        );
-        if let Some(budget) = thinking.thinking_budget {
-            tc.insert("thinkingBudget".to_owned(), json!(budget));
-        }
-        if let Some(level) = thinking.thinking_level {
-            tc.insert(
-                "thinkingLevel".to_owned(),
-                Value::String(level.as_wire_str().to_owned()),
-            );
-        }
-        cfg.insert("thinkingConfig".to_owned(), Value::Object(tc));
-    }
-    if cfg.is_empty() {
-        None
-    } else {
-        Some(Value::Object(cfg))
-    }
 }
 
 fn resolve_replay_attachments(
