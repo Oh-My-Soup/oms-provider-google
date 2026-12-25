@@ -24,16 +24,17 @@ use oms_contracts::{
 };
 use oms_provider_google::{
     AtomicEpochProvider, DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions, EpochSnapshot, FixedClock,
-    GEMINI_25_FLASH_MAX_THINKING_BUDGET, GEMINI_25_LOW_THINKING_BUDGET,
-    GEMINI_25_MEDIUM_THINKING_BUDGET, GEMINI_25_MIN_THINKING_BUDGET,
+    GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET, GEMINI_25_FLASH_MAX_THINKING_BUDGET,
+    GEMINI_25_LOW_THINKING_BUDGET, GEMINI_25_MEDIUM_THINKING_BUDGET, GEMINI_25_MIN_THINKING_BUDGET,
     GEMINI_25_PRO_MAX_THINKING_BUDGET, GOOGLE_PER_USER_QUOTA_PATH, GOOGLE_QUOTA_SUMMARY_PATH,
     GoogleAuthMode, GoogleError, GoogleGeminiConfig, GoogleGeminiProvider, GoogleQuotaEndpoint,
     GoogleQuotaFetcher, GoogleQuotaSnapshot, GoogleQuotaSource, GoogleQuotaStatus, GoogleQuotaUnit,
     GoogleStreamGuardsConfig, GoogleStreamHooks, GoogleThinkingConfig, GoogleThinkingLevel,
-    GoogleThinkingMode, GoogleTurnOptions, MAX_QUOTA_WINDOWS, ParseContext, RetryPolicy,
-    StreamHealEvent, ThinkingLoopEvent, clamp_gemini_thinking_budget, effective_cache_retention,
-    effective_service_tier, encode_generate_content_request_with_options, encode_service_tier,
-    google_thinking_spec, map_effort_to_google_thinking_level, parse_generate_content_stream,
+    GoogleThinkingMode, GoogleTurnOptions, InMemoryReplayPayloadStore, MAX_QUOTA_WINDOWS,
+    ParseContext, RetryPolicy, StreamHealEvent, ThinkingLoopEvent, clamp_gemini_thinking_budget,
+    effective_cache_retention, effective_service_tier,
+    encode_generate_content_request_with_options, encode_service_tier, google_thinking_spec,
+    map_effort_to_google_thinking_level, parse_generate_content_stream,
     parse_generate_content_stream_with_guards, parse_google_duration_ms,
     parse_google_per_user_quota_json, parse_google_quota_error_body,
     parse_google_quota_summary_json, parse_google_rate_limit_headers, parse_iso8601_utc_unix_ms,
@@ -229,7 +230,6 @@ fn gemini_two_point_five_flash_maps_off_to_zero_and_clamps_efforts_to_model_boun
     for model in [
         "gemini-2.5-flash",
         "models/gemini-2.5-flash-001",
-        "gemini-2.5-flash-lite",
         "gemini-2.5-flash-preview-09-2025",
     ] {
         let spec = google_thinking_spec(model);
@@ -237,6 +237,7 @@ fn gemini_two_point_five_flash_maps_off_to_zero_and_clamps_efforts_to_model_boun
         assert!(spec.supports_off);
         assert_eq!(spec.min_budget, GEMINI_25_MIN_THINKING_BUDGET);
         assert_eq!(spec.max_budget, GEMINI_25_FLASH_MAX_THINKING_BUDGET);
+        assert_eq!(spec.default_effort, ThinkingEffort::High);
 
         let off = resolve_google_thinking_effort(model, ThinkingEffort::Off);
         assert_eq!(off.effective_effort, ThinkingEffort::Off);
@@ -309,6 +310,111 @@ fn gemini_two_point_five_flash_maps_off_to_zero_and_clamps_efforts_to_model_boun
             None
         );
     }
+}
+
+#[test]
+fn gemini_two_point_five_flash_lite_defaults_off_and_clamps_positive_budgets_to_five_hundred_twelve()
+ {
+    for model in [
+        "gemini-2.5-flash-lite",
+        "models/gemini-2.5-flash-lite-001",
+        "gemini-2.5-flash-lite-preview-06-17",
+        "gemini-2.5-flash-lite-preview-09-2025",
+    ] {
+        let spec = google_thinking_spec(model);
+        assert_eq!(spec.mode, GoogleThinkingMode::Budget, "model={model}");
+        assert!(spec.supports_off, "model={model}");
+        assert_eq!(
+            spec.min_budget, GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET,
+            "model={model}"
+        );
+        assert_eq!(spec.min_budget, 512, "model={model}");
+        assert_eq!(
+            spec.max_budget, GEMINI_25_FLASH_MAX_THINKING_BUDGET,
+            "model={model}"
+        );
+        assert_eq!(spec.default_effort, ThinkingEffort::Off, "model={model}");
+
+        // Auto and Inherit-without-parent default cleanly to thinkingBudget: 0 (disabled).
+        let auto = resolve_google_thinking(model, EffortPolicy::Auto, None, false);
+        assert_eq!(auto.effective_effort, ThinkingEffort::Off);
+        assert!(!auto.was_clamped);
+        assert_eq!(auto.thinking_config, Some(GoogleThinkingConfig::disabled()));
+
+        let inherit_none = resolve_google_thinking(model, EffortPolicy::Inherit, None, false);
+        assert_eq!(inherit_none.effective_effort, ThinkingEffort::Off);
+        assert_eq!(
+            inherit_none.thinking_config,
+            Some(GoogleThinkingConfig::disabled())
+        );
+
+        // Minimal emits legal floor 512 (never 128, which Gemini rejects with HTTP 400).
+        let minimal = resolve_google_thinking_effort(model, ThinkingEffort::Minimal);
+        assert_eq!(minimal.effective_effort, ThinkingEffort::Minimal);
+        assert!(!minimal.was_clamped);
+        assert_eq!(
+            minimal.thinking_config,
+            Some(GoogleThinkingConfig::with_budget(
+                GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET
+            ))
+        );
+
+        let low = resolve_google_thinking_effort(model, ThinkingEffort::Low);
+        assert_eq!(
+            low.thinking_config,
+            Some(GoogleThinkingConfig::with_budget(
+                GEMINI_25_LOW_THINKING_BUDGET
+            ))
+        );
+        let medium = resolve_google_thinking_effort(model, ThinkingEffort::Medium);
+        assert_eq!(
+            medium.thinking_config,
+            Some(GoogleThinkingConfig::with_budget(
+                GEMINI_25_MEDIUM_THINKING_BUDGET
+            ))
+        );
+        let high = resolve_google_thinking_effort(model, ThinkingEffort::High);
+        assert_eq!(
+            high.thinking_config,
+            Some(GoogleThinkingConfig::with_budget(
+                GEMINI_25_FLASH_MAX_THINKING_BUDGET
+            ))
+        );
+        let max = resolve_google_thinking_effort(model, ThinkingEffort::Max);
+        assert!(max.was_clamped);
+        assert_eq!(max.effective_effort, ThinkingEffort::High);
+        assert_eq!(
+            max.thinking_config,
+            Some(GoogleThinkingConfig::with_budget(
+                GEMINI_25_FLASH_MAX_THINKING_BUDGET
+            ))
+        );
+
+        // Direct budget clamping admits 0 and clamps 1..=511 up to 512.
+        assert_eq!(clamp_gemini_thinking_budget(model, 0), Some(0));
+        for low_budget in [1, 16, 128, 511, 512] {
+            assert_eq!(
+                clamp_gemini_thinking_budget(model, low_budget),
+                Some(512),
+                "model={model} budget={low_budget}"
+            );
+        }
+        assert_eq!(clamp_gemini_thinking_budget(model, 4_096), Some(4_096));
+        assert_eq!(
+            clamp_gemini_thinking_budget(model, 100_000),
+            Some(GEMINI_25_FLASH_MAX_THINKING_BUDGET)
+        );
+        assert_eq!(
+            map_effort_to_google_thinking_level(model, ThinkingEffort::High),
+            None
+        );
+    }
+
+    // Non-reasoning media variant remains unsupported.
+    assert_eq!(
+        google_thinking_spec("gemini-2.5-flash-lite-image").mode,
+        GoogleThinkingMode::Unsupported
+    );
 }
 
 #[test]
@@ -1814,4 +1920,661 @@ async fn provider_passively_captures_rate_limit_and_quota_failure_snapshots_for_
         active_req.url,
         format!("{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-flash")
     );
+}
+
+// ============================================================================
+// 5. Verifier Remediation Regressions (Flush Boundaries, Signatures, Quota, Fences)
+// ============================================================================
+
+#[tokio::test]
+async fn unterminated_think_tag_flushes_at_part_boundaries_so_subsequent_text_stays_visible() {
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"unterminated-think-boundary"),
+        compatibility_key: base_config("gemini-2.5-flash").compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. Unterminated <think> in part 0 followed by a second text part (part_idx > 0).
+    let sse_second_text = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unterm_text",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "<think>leaked reasoning without close" },
+                        { "text": "Visible second text part." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, rx) = mpsc::channel(32);
+    let res = parse_generate_content_stream(
+        sse_second_text.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events = drain_events(rx).await;
+    assert_eq!(
+        res.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "leaked reasoning without close".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Visible second text part.".to_owned(),
+            },
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::TextDelta { delta } if delta == "Visible second text part."
+    )));
+
+    // 2. Unterminated <think> followed by a functionCall and then a visible text part.
+    let sse_after_call = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unterm_fc",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "<think>plan before tool" },
+                        { "functionCall": { "id": "fc_1", "name": "read_file", "args": { "path": "a.rs" } } },
+                        { "text": "Visible text after call." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res = parse_generate_content_stream(
+        sse_after_call.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(res.assistant_content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Text { text } if text == "Visible text after call."
+    )));
+
+    // 3. Unterminated <think> followed by a native thought part and then a visible text part.
+    let sse_after_thought = concat!(
+        "data: {\"responseId\":\"gem_unterm_th\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>leaked\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_unterm_th\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\" native\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_unterm_th\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible after thought.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res = parse_generate_content_stream(
+        sse_after_thought.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(res.assistant_content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Text { text } if text == "Visible after thought."
+    )));
+}
+
+#[tokio::test]
+async fn unterminated_dsml_envelope_and_harmony_tool_body_reset_at_part_boundaries() {
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"unterminated-envelopes"),
+        compatibility_key: base_config("gemini-2.5-flash").compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // Unterminated DSML envelope in part 0 must not swallow part 1 visible text.
+    let sse_dsml = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unterm_dsml",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\">unclosed" },
+                        { "text": "Visible after DSML envelope." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_dsml = parse_generate_content_stream(
+        sse_dsml.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_dsml.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible after DSML envelope.".to_owned(),
+        }]
+    );
+
+    // Unterminated HarmonyToolBody in part 0 must not swallow part 1 visible text.
+    let sse_harmony_tool = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unterm_harmony_tool",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "<|channel|>commentary to=functions.bash<|message|>{\"cmd\":\"ls\"}" },
+                        { "text": "Visible after Harmony tool body." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_harmony = parse_generate_content_stream(
+        sse_harmony_tool.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_harmony.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible after Harmony tool body.".to_owned(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn dangling_harmony_prefix_flushes_at_eof_and_part_boundary_for_both_strip_modes() {
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"dangling-harmony"),
+        compatibility_key: base_config("gemini-2.5-flash").compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. strip_harmony_tokens = true: dangling <|start|>, <|start|>assistant, <|channel|> at EOF
+    //    must fire on_stream_healed with stripped_tokens > 0 even though healer.buffered_len() == 0.
+    for prefix in ["<|start|>", "<|start|>assistant", "<|channel|>"] {
+        let sse = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_dangling_strip",
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": prefix }] },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let healed = Arc::new(Mutex::new(Vec::<StreamHealEvent>::new()));
+        let healed_writer = Arc::clone(&healed);
+        let (tx, _rx) = mpsc::channel(16);
+        let res = parse_generate_content_stream_with_guards(
+            sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            GoogleStreamGuardsConfig::default(),
+            GoogleStreamHooks::new().with_on_stream_healed(Arc::new(move |event| {
+                healed_writer.lock().unwrap().push(*event);
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            res.assistant_content.is_empty(),
+            "stripped dangling prefix {prefix:?} must not emit visible prose"
+        );
+        let stripped_total: usize = healed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.stripped_tokens)
+            .sum();
+        assert!(
+            stripped_total >= 1,
+            "expected on_stream_healed stripped_tokens >= 1 for dangling {prefix:?}"
+        );
+    }
+
+    // 2. strip_harmony_tokens = true at part boundary: dangling <|start|> in part 0 must NOT
+    //    swallow a leading "assistant" word in part 1.
+    let sse_boundary = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_dangling_part_boundary",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "<|start|>" },
+                        { "text": "assistant confirmed the deployment." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(16);
+    let res_boundary = parse_generate_content_stream(
+        sse_boundary.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_boundary.assistant_content,
+        vec![ContentBlock::Text {
+            text: "assistant confirmed the deployment.".to_owned(),
+        }]
+    );
+
+    // 3. strip_harmony_tokens = false: dangling Harmony prefixes at EOF must flush verbatim as
+    //    visible prose rather than being silently deleted.
+    let preserve_cfg = GoogleStreamGuardsConfig::new().with_stream_heal(Some(
+        StreamHealConfig::new().with_strip_harmony_tokens(false),
+    ));
+    for prefix in ["<|start|>", "<|start|>assistant", "<|channel|>"] {
+        let sse = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_dangling_preserve",
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": prefix }] },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let res = parse_generate_content_stream_with_guards(
+            sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            preserve_cfg,
+            GoogleStreamHooks::default(),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res.assistant_content,
+            vec![ContentBlock::Text {
+                text: prefix.to_owned(),
+            }],
+            "dangling {prefix:?} must flush as prose when strip_harmony_tokens is false"
+        );
+    }
+}
+
+#[tokio::test]
+async fn conflicting_thought_signature_flushes_buffered_healer_bytes_onto_original_signed_part() {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"sig-conflict-flush"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // Case 1: Chunk 1 has "a <" with SIG_1 (healer emits "a " and buffers "<"), then Chunk 2
+    // (part_idx == 0) has "b" with SIG_2. "<" must flush onto SIG_1, NOT migrate onto SIG_2.
+    let sse_text_conflict = concat!(
+        "data: {\"responseId\":\"gem_sig_1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a <\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_sig_1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let replay_store = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res1 = parse_generate_content_stream(
+        sse_text_conflict.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&replay_store),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res1.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "a <".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "b".to_owned(),
+            },
+        ]
+    );
+
+    // Replay into next turn and verify exact verbatim (text, thoughtSignature) pairs.
+    let mut plan2 = user_plan("gemini-2.5-pro", "first");
+    plan2.turn_id = TurnId::new(2);
+    plan2.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: res1.assistant_content,
+        created_at_unix_ms: 1_767_225_600_100,
+        injection_receipts: Vec::new(),
+    });
+    plan2.replay_attachments = res1.replay_attachments;
+    let encoded = encode_generate_content_request_with_options(
+        &config,
+        &plan2,
+        &EncodeOptions::new().with_replay_store(&replay_store),
+    )
+    .unwrap();
+    let replayed_parts = encoded.body["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(
+        replayed_parts,
+        &vec![
+            json!({ "text": "a <", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "b", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // Case 2: Chunk 1 has "a <" with SIG_1, then Chunk 2 has empty text "" with SIG_2.
+    // Must flush "<" onto SIG_1 BEFORE handling piece.is_empty().
+    let sse_empty_conflict = concat!(
+        "data: {\"responseId\":\"gem_sig_2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a <\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_sig_2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let replay_store_empty = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res2 = parse_generate_content_stream(
+        sse_empty_conflict.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&replay_store_empty),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res2.assistant_content,
+        vec![ContentBlock::Text {
+            text: "a <".to_owned(),
+        }]
+    );
+    let mut plan3 = user_plan("gemini-2.5-pro", "first");
+    plan3.turn_id = TurnId::new(2);
+    plan3.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: res2.assistant_content,
+        created_at_unix_ms: 1_767_225_600_100,
+        injection_receipts: Vec::new(),
+    });
+    plan3.replay_attachments = res2.replay_attachments;
+    let encoded_empty = encode_generate_content_request_with_options(
+        &config,
+        &plan3,
+        &EncodeOptions::new().with_replay_store(&replay_store_empty),
+    )
+    .unwrap();
+    let replayed_empty_parts = encoded_empty.body["contents"][1]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        replayed_empty_parts,
+        &vec![
+            json!({ "text": "a <", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // Case 3: Chunk 1 has "a <think>secret" with SIG_1 (parts.last() becomes Thought), then
+    // Chunk 2 arrives with visible "b" and SIG_2; SIG_2 must flush InThinkingTag first.
+    let sse_think_sig_conflict = concat!(
+        "data: {\"responseId\":\"gem_sig_3\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_sig_3\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res3 = parse_generate_content_stream(
+        sse_think_sig_conflict.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res3.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "a ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "b".to_owned(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn quota_fetcher_recomputes_snapshot_status_when_http_headers_report_exhaustion_or_warning() {
+    let clock = Arc::new(FixedClock::new(1_767_225_600_000));
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        // 1. 200 OK per-user monthly quota is Ok (10% used), but HTTP headers report exhausted
+        //    requests counter and Retry-After.
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([
+                ("x-ratelimit-limit-requests".to_owned(), "100".to_owned()),
+                ("x-ratelimit-remaining-requests".to_owned(), "0".to_owned()),
+                ("retry-after".to_owned(), "25".to_owned()),
+            ]),
+            body: br#"{"remainingPercentage":90.0,"resetTime":"2026-02-01T00:00:00Z"}"#.to_vec(),
+            final_url: format!(
+                "https://generativelanguage.googleapis.com{GOOGLE_PER_USER_QUOTA_PATH}"
+            ),
+            redirect_count: 0,
+        }),
+        // 2. 200 OK summary bucket is Ok (20% used), but HTTP headers report Warning (85% used).
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([
+                ("x-ratelimit-limit-tokens".to_owned(), "1000".to_owned()),
+                ("x-ratelimit-remaining-tokens".to_owned(), "150".to_owned()),
+            ]),
+            body: br#"{"buckets":[{"bucketId":"gemini-5h","remainingFraction":0.8}]}"#.to_vec(),
+            final_url: format!(
+                "https://generativelanguage.googleapis.com{GOOGLE_QUOTA_SUMMARY_PATH}"
+            ),
+            redirect_count: 0,
+        }),
+    ]));
+
+    let fetcher = GoogleQuotaFetcher::new(
+        base_config("gemini-2.5-pro").with_auth_mode(GoogleAuthMode::OAuthBearer),
+        broker,
+    )
+    .unwrap()
+    .with_clock(clock);
+
+    let exhausted_snap = fetcher.fetch_quota().await.unwrap();
+    assert_eq!(exhausted_snap.status, GoogleQuotaStatus::Exhausted);
+    assert!(exhausted_snap.is_exhausted());
+    assert_eq!(exhausted_snap.max_used_pct(), Some(100.0));
+    assert_eq!(exhausted_snap.retry_after_ms, Some(25_000));
+
+    let warning_snap = fetcher
+        .with_endpoint(GoogleQuotaEndpoint::QuotaSummary { project_id: None })
+        .fetch_quota()
+        .await
+        .unwrap();
+    assert_eq!(warning_snap.status, GoogleQuotaStatus::Warning);
+    assert!(!warning_snap.is_exhausted());
+    assert_eq!(warning_snap.max_used_pct(), Some(85.0));
+}
+
+#[test]
+fn rate_limit_counter_headers_round_remaining_percentage_to_tenths_without_float_drift() {
+    let now_ms = 1_767_225_600_000_u64;
+    let affinity = ProviderAccountAffinity::new("acct-tenths").unwrap();
+
+    for (limit, remaining, expected_used, expected_rem, expected_status) in [
+        ("1000", "1", 99.9, 0.1, GoogleQuotaStatus::Warning),
+        ("1000", "3", 99.7, 0.3, GoogleQuotaStatus::Warning),
+        ("1000", "999", 0.1, 99.9, GoogleQuotaStatus::Ok),
+    ] {
+        let headers = BTreeMap::from([
+            ("x-ratelimit-limit-requests".to_owned(), limit.to_owned()),
+            (
+                "x-ratelimit-remaining-requests".to_owned(),
+                remaining.to_owned(),
+            ),
+        ]);
+        let snap = parse_google_rate_limit_headers(&headers, affinity.clone(), now_ms, Some(200))
+            .expect("counter headers must parse");
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(
+            snap.windows[0].used_pct,
+            Some(expected_used),
+            "limit={limit} remaining={remaining}"
+        );
+        assert_eq!(
+            snap.windows[0].remaining_pct,
+            Some(expected_rem),
+            "limit={limit} remaining={remaining}"
+        );
+        assert_eq!(snap.windows[0].status, expected_status);
+    }
+}
+
+#[tokio::test]
+async fn harmony_leak_scanner_enforces_commonmark_three_space_fence_indent_limit() {
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"fence-indent-limit"),
+        compatibility_key: base_config("gemini-2.5-flash").compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. 4-space indented ``` and tab-indented ``` are indented code blocks (NOT fences), so
+    //    subsequent Harmony prose leaks MUST still trigger on_harmony_leak.
+    for fake_fence_line in ["    ```rust\n", "\t```rust\n"] {
+        let payload = format!("{fake_fence_line}<|start|>assistant\n");
+        let sse = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_indent_fence",
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": payload }] },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let leaks_writer = Arc::clone(&leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            GoogleStreamGuardsConfig::default(),
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                leaks_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !leaks.lock().unwrap().is_empty(),
+            "line {fake_fence_line:?} must not open a fence and suppress on_harmony_leak"
+        );
+    }
+
+    // 2. 3-space indented ``` IS a legal CommonMark fence; a 4-space indented ``` inside it does
+    //    NOT close it, while a 3-space indented ``` closes it so later leaks fire.
+    let valid_fence_payload = concat!(
+        "   ```rust\n",
+        "let inside_one = \"<|start|>\";\n",
+        "    ```\n",
+        "let still_inside = \"<|channel|>\";\n",
+        "   ```\n",
+        "After close: <|end|>\n"
+    );
+    let sse_valid = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_valid_fence_3sp",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": valid_fence_payload }] },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+    let leaks_writer = Arc::clone(&leaks);
+    let (tx, _rx) = mpsc::channel(16);
+    parse_generate_content_stream_with_guards(
+        sse_valid.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+            leaks_writer.lock().unwrap().push(leak.clone());
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    let seen_tokens: Vec<String> = leaks
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|leak| leak.signals.iter().map(|sig| sig.text.clone()))
+        .collect();
+    assert_eq!(seen_tokens, vec!["<|end|>".to_owned()]);
 }
