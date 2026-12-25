@@ -41,7 +41,9 @@ use self::options::{
     ImageSlotKey, RequestImagePlan, ResolvedImagePart, build_generation_config,
     encode_service_tier, encode_tool_outcome_parts, image_placeholder_text,
 };
-pub use self::options::{MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES};
+pub use self::options::{
+    MAX_GOOGLE_REQUEST_IMAGES, MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES,
+};
 use crate::{
     config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},

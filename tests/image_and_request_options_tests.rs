@@ -342,33 +342,30 @@ async fn multimodal_image_ref_validates_fail_closed_and_degrades_unavailable_or_
         json!({ "text": format!("[image_ref: image/png {empty_ref}]") })
     );
 
-    // 3. Non-content-addressed BlobRef fails closed before touching the broker.
+    // 3. A BlobRef that is not content-addressed degrades to placeholder text.
+    let non_hashed_plan = sample_plan(vec![user_message(
+        1,
+        vec![ContentBlock::ImageRef {
+            blob_ref: non_hashed_ref.clone(),
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+    let non_hashed_degraded = encode_generate_content_request_with_options(
+        &config,
+        &non_hashed_plan,
+        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+    )
+    .expect("a blob ref without a digest must degrade to placeholder text");
+    assert_eq!(
+        non_hashed_degraded.body["contents"][0]["parts"][0],
+        json!({ "text": format!("[image_ref: image/png {non_hashed_ref}]") })
+    );
+
+    // 4. SHA-256 digest mismatch fails closed before touching the broker.
     let broker = Arc::new(QueuedHttpBroker::new(Vec::new()));
     let provider = GoogleGeminiProvider::new(config.clone(), broker.clone())
         .unwrap()
         .with_image_resolver(resolver.clone());
-    let non_hashed_plan = sample_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: non_hashed_ref,
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let (tx_non_hashed, _rx_non_hashed) = mpsc::channel(4);
-    let non_hashed_err = provider
-        .stream_turn_typed(non_hashed_plan, tx_non_hashed)
-        .await
-        .expect_err("non-content-addressed blob ref must fail closed");
-    assert!(matches!(
-        non_hashed_err,
-        GoogleError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
-    ));
-    assert!(matches!(
-        SdkError::from(non_hashed_err),
-        SdkError::InvalidArgument(_)
-    ));
-
-    // 4. SHA-256 digest mismatch fails closed.
     let tampered_plan = sample_plan(vec![user_message(
         1,
         vec![ContentBlock::ImageRef {
@@ -1168,6 +1165,37 @@ fn an_image_above_the_request_budget_does_not_displace_older_images() {
     assert_eq!(
         encoded.body["contents"][1]["parts"][0],
         json!({ "text": format!("[image_ref: image/png {large_ref}]") })
+    );
+}
+
+#[test]
+fn one_request_has_at_most_3600_images_and_the_newest_are_sent() {
+    let bytes = b"\x89PNG\r\n\x1a\ncount".to_vec();
+    let blob_ref = sha256_blob_ref(&bytes);
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(blob_ref.clone(), bytes);
+
+    let image = ContentBlock::ImageRef {
+        blob_ref: blob_ref.clone(),
+        media_type: "image/png".to_owned(),
+    };
+    let encoded = encode_generate_content_request_with_options(
+        &default_config(),
+        &sample_plan(vec![user_message(1, vec![image; 3_601])]),
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    let parts = encoded.body["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 3_601);
+    assert_eq!(
+        parts[0],
+        json!({ "text": format!("[image_ref: image/png {blob_ref}]") })
+    );
+    assert!(
+        parts[1..]
+            .iter()
+            .all(|part| part.get("inlineData").is_some())
     );
 }
 

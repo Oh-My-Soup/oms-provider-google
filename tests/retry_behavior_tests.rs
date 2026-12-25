@@ -372,10 +372,11 @@ async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_b
         "expected >= 6200ms Retry-After backoff, observed {elapsed:?}"
     );
 
-    // Every single retry attempt preserved brokered credentials, DenyAll redirects, and fresh epochs.
+    // Every retry kept the brokered credentials, DenyAll redirects, and the epochs of the turn,
+    // although the lease was replaced during each attempt.
     let captured = broker.captured();
     assert_eq!(captured.len(), 4);
-    for (idx, req) in captured.iter().enumerate() {
+    for req in &captured {
         assert_eq!(req.redirect_policy, RedirectPolicy::DenyAll);
         assert_eq!(
             req.secret_handle.as_ref().map(SecretHandleId::as_str),
@@ -385,10 +386,7 @@ async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_b
         assert_eq!(req.credential_prefix, None);
         assert!(!req.url.contains("key="));
         assert!(!req.headers.contains_key("x-goog-api-key"));
-        assert_eq!(
-            req.lease_epoch,
-            LeaseEpoch::new(10 + u64::try_from(idx).unwrap())
-        );
+        assert_eq!(req.lease_epoch, LeaseEpoch::new(10));
     }
 
     // Downstream received clean single turn lifecycle with zero duplicate ack/completed events.
@@ -402,6 +400,43 @@ async fn pre_delta_transient_http_statuses_retry_with_retry_after_and_preserve_b
         .count();
     assert_eq!(ack_count, 1);
     assert_eq!(completed_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_too_long_prompt_is_not_retried_even_when_a_header_asks_for_it() {
+    let overflow = http_error_response(
+        400,
+        BTreeMap::from([("x-should-retry".to_owned(), "true".to_owned())]),
+        "INVALID_ARGUMENT",
+        "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+    );
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(overflow),
+        Ok(sse_ok_text("gem_should_never_run", "unreachable")),
+    ]));
+    let policy = RetryPolicy::default().with_max_attempts(2);
+    let provider =
+        GoogleGeminiProvider::new(default_config().with_retry_policy(policy), broker.clone())
+            .unwrap();
+
+    let (tx, _rx) = mpsc::channel(8);
+    let error = provider
+        .stream_turn(simple_user_plan(), tx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(broker.captured().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

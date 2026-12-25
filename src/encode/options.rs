@@ -19,6 +19,10 @@ use crate::{config::GoogleGeminiConfig, error::GoogleError};
 /// Maximum number of `stopSequences` accepted by the Google Gemini `GenerateContent` API.
 pub const MAX_GOOGLE_STOP_SEQUENCES: usize = 5;
 
+/// Maximum number of images in one request (`CS-37`):
+/// <https://ai.google.dev/gemini-api/docs/image-understanding#file-limit>
+pub const MAX_GOOGLE_REQUEST_IMAGES: usize = 3_600;
+
 /// Total base64-encoded byte budget across all inline `inlineData` images in a single Gemini
 /// `GenerateContent` request (`CS-37`).
 ///
@@ -36,7 +40,7 @@ pub(super) enum ResolvedImagePart {
     Inline(Value),
     /// Placeholder text used when no resolver is configured, the blob is unavailable/oversized,
     /// the image format is unsupported by Gemini (such as `image/gif`), or the request-wide
-    /// image budget has been filled by newer images.
+    /// image limits have been reached by newer images.
     Placeholder(String),
 }
 
@@ -58,7 +62,8 @@ pub(super) struct ImageSlotKey {
     pub(super) tool_result_part: Option<usize>,
 }
 
-/// Pre-resolved multimodal image table enforcing [`MAX_TOTAL_INLINE_IMAGE_BYTES`] newest-first.
+/// Pre-resolved multimodal image table enforcing [`MAX_GOOGLE_REQUEST_IMAGES`] and
+/// [`MAX_TOTAL_INLINE_IMAGE_BYTES`] newest-first.
 pub(super) enum RequestImagePlan {
     /// No [`ImagePayloadResolver`] was configured; every `ImageRef` degrades to placeholder text.
     NoResolver,
@@ -72,11 +77,12 @@ impl RequestImagePlan {
     /// - When `image_resolver` is `None`, returns [`Self::NoResolver`] so every image degrades to
     ///   `[image_ref: ...]` placeholder text and sessions remain operable without a resolver.
     /// - When `image_resolver` is `Some`:
-    ///   - Fails closed on non-content-addressed `BlobRef`s and SHA-256 digest mismatches.
+    ///   - Fails closed on SHA-256 digest mismatches.
     ///   - Degrades unsupported/disallowed MIME types (including `image/gif` and legacy
-    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, and images that do
-    ///     not fit into the rest of [`MAX_TOTAL_INLINE_IMAGE_BYTES`] (measured in base64-encoded
-    ///     wire bytes) to placeholder text so session history never bricks subsequent turns.
+    ///     `application/octet-stream`), non-content-addressed `BlobRef`s, empty payloads,
+    ///     missing/evicted blobs, and images beyond [`MAX_GOOGLE_REQUEST_IMAGES`] or the rest of
+    ///     [`MAX_TOTAL_INLINE_IMAGE_BYTES`] (measured in base64-encoded wire bytes) to placeholder
+    ///     text so session history never bricks subsequent turns.
     pub(super) fn resolve(
         messages: &[CanonicalMessage],
         msg_start_idx: usize,
@@ -156,6 +162,7 @@ impl RequestImagePlan {
 
         let mut encoded_slots = HashMap::with_capacity(slots.len());
         let mut remaining_encoded_bytes = MAX_TOTAL_INLINE_IMAGE_BYTES;
+        let mut inline_images = 0usize;
 
         // Walk newest -> oldest so recent images consume the 16 MiB base64 budget first. The
         // resolver gets the rest of the budget as its limit, so an image that does not fit is
@@ -168,7 +175,7 @@ impl RequestImagePlan {
                 );
                 continue;
             };
-            if parsed_mime == AllowedImageMime::Gif {
+            if parsed_mime == AllowedImageMime::Gif || inline_images >= MAX_GOOGLE_REQUEST_IMAGES {
                 encoded_slots.insert(
                     key,
                     ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
@@ -185,6 +192,7 @@ impl RequestImagePlan {
                 None,
             ) {
                 Ok(encoded) => {
+                    inline_images += 1;
                     remaining_encoded_bytes =
                         remaining_encoded_bytes.saturating_sub(encoded.base64_data().len());
                     encoded_slots.insert(
@@ -196,7 +204,8 @@ impl RequestImagePlan {
                     ImageEncodeError::MissingPayload { .. }
                     | ImageEncodeError::PayloadTooLarge { .. }
                     | ImageEncodeError::UnsupportedMediaType { .. }
-                    | ImageEncodeError::EmptyPayload { .. },
+                    | ImageEncodeError::EmptyPayload { .. }
+                    | ImageEncodeError::NotContentAddressed { .. },
                 ) => {
                     encoded_slots.insert(
                         key,
@@ -205,10 +214,9 @@ impl RequestImagePlan {
                         )),
                     );
                 }
-                Err(
-                    err @ (ImageEncodeError::NotContentAddressed { .. }
-                    | ImageEncodeError::DigestMismatch(_)),
-                ) => return Err(GoogleError::ImageEncode(err)),
+                Err(err @ ImageEncodeError::DigestMismatch(_)) => {
+                    return Err(GoogleError::ImageEncode(err));
+                }
             }
         }
 
