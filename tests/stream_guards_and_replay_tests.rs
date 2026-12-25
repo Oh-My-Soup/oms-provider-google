@@ -2798,11 +2798,17 @@ async fn healed_thinking_never_coalesces_with_native_signed_thought_parts_in_eit
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_split, &store_split),
-        vec![json!({
-            "thought": true,
-            "text": "Native part one part two.",
-            "thoughtSignature": "SIG_SPLIT"
-        })]
+        vec![
+            json!({
+                "thought": true,
+                "text": "Native part one "
+            }),
+            json!({
+                "thought": true,
+                "text": "part two.",
+                "thoughtSignature": "SIG_SPLIT"
+            }),
+        ]
     );
 }
 
@@ -4339,14 +4345,9 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     assert_eq!(streamed_text_harmony, "Intro Answer");
     assert_eq!(
         res_harmony.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "Intro ".to_owned(),
-            },
-            ContentBlock::Text {
-                text: "Answer".to_owned(),
-            },
-        ]
+        vec![ContentBlock::Text {
+            text: "Intro Answer".to_owned(),
+        }]
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_harmony, &store_harmony),
@@ -4374,14 +4375,9 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     .unwrap();
     assert_eq!(
         res_dsml.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "Intro ".to_owned(),
-            },
-            ContentBlock::Text {
-                text: "Answer".to_owned(),
-            },
-        ]
+        vec![ContentBlock::Text {
+            text: "Intro Answer".to_owned(),
+        }]
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_dsml, &store_dsml),
@@ -4421,14 +4417,9 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     );
     assert_eq!(
         res_fence.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "```xml\n".to_owned(),
-            },
-            ContentBlock::Text {
-                text: "<think>literal example</think>\n<|start|>assistant\n```".to_owned(),
-            },
-        ]
+        vec![ContentBlock::Text {
+            text: "```xml\n<think>literal example</think>\n<|start|>assistant\n```".to_owned(),
+        }]
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_fence, &store_fence),
@@ -4456,14 +4447,9 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     .unwrap();
     assert_eq!(
         res_inline.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "Use `<think>".to_owned(),
-            },
-            ContentBlock::Text {
-                text: "literal</think>` here.".to_owned(),
-            },
-        ]
+        vec![ContentBlock::Text {
+            text: "Use `<think>literal</think>` here.".to_owned(),
+        }]
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_inline, &store_inline),
@@ -4961,7 +4947,8 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
     };
 
     // 1. Signed chunk ending inside `<think>` -> unsigned chunk closing `</think>After ` ->
-    //    signed chunk `"end"` (`SIG_2`) must coalesce into `Text("After end", Some("SIG_2"))`.
+    //    signed chunk `"end"` (`SIG_2`) must stay in one `Text("After end")` block without a false
+    //    signature conflict while replaying unsigned `"After "` and signed `"end"` verbatim.
     let sse_think_to_sig2 = concat!(
         "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"</think>After \"}]}}]}\n\n",
@@ -4997,7 +4984,8 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         replay_encoded_model_parts(&config, &res_think, &store_think),
         vec![
             json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "After end", "thoughtSignature": "SIG_2" }),
+            json!({ "text": "After " }),
+            json!({ "text": "end", "thoughtSignature": "SIG_2" }),
         ]
     );
 
@@ -5077,7 +5065,8 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         replay_encoded_model_parts(&config, &res_harmony, &store_harmony),
         vec![
             json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "After end", "thoughtSignature": "SIG_2" }),
+            json!({ "text": "After " }),
+            json!({ "text": "end", "thoughtSignature": "SIG_2" }),
         ]
     );
 
@@ -5117,7 +5106,8 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         replay_encoded_model_parts(&config, &res_fenced, &store_fenced),
         vec![
             json!({ "text": "Before\n", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "\nAfter end", "thoughtSignature": "SIG_2" }),
+            json!({ "text": "\nAfter " }),
+            json!({ "text": "end", "thoughtSignature": "SIG_2" }),
         ]
     );
 
@@ -5158,6 +5148,93 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         vec![
             json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
             json!({ "text": "Other", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn redacted_segmented_text_preserves_call_signature_index_and_unsigned_lookahead_stays_isolated()
+ {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"segmented-redaction-and-lookahead"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. Gemini 2.5 first-chunk-signed text followed by unsigned text and a signed function call:
+    //    redacting the single logical `ContentBlock::Text` in history must keep logical indexing
+    //    aligned so the following `functionCall` still receives its verbatim `thoughtSignature`.
+    let sse_segmented_with_call = concat!(
+        "data: {\"responseId\":\"gem_redact_seg\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"I'll \",\"thoughtSignature\":\"SIG_TEXT\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_redact_seg\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"inspect secret.txt.\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_redact_seg\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"fc_redact\",\"name\":\"read_file\",\"args\":{\"path\":\"secret.txt\"}},\"thoughtSignature\":\"SIG_CALL\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_redact = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_redact = parse_generate_content_stream(
+        sse_segmented_with_call.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_redact),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_redact.assistant_content.len(), 2);
+    assert_eq!(
+        res_redact.assistant_content[0],
+        ContentBlock::Text {
+            text: "I'll inspect secret.txt.".to_owned(),
+        }
+    );
+
+    let mut redacted_result = res_redact.clone();
+    redacted_result.assistant_content[0] = ContentBlock::Redacted {
+        reason: "policy".to_owned(),
+        digest: None,
+    };
+    assert_eq!(
+        replay_encoded_model_parts(&config, &redacted_result, &store_redact),
+        vec![
+            json!({ "text": "[redacted: policy]" }),
+            json!({
+                "functionCall": { "id": "fc_redact", "name": "read_file", "args": { "path": "secret.txt" } },
+                "thoughtSignature": "SIG_CALL"
+            }),
+        ]
+    );
+
+    // 2. Signed chunk ending in healer lookahead (`"Intro <"`) followed by an unsigned continuation
+    //    byte (`"t"`) still buffered at EOF must flush `"<t"` as unsigned without polluting `SIG_1`.
+    let sse_signed_lookahead_then_unsigned = concat!(
+        "data: {\"responseId\":\"gem_lookahead_iso\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_lookahead_iso\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"t\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_lookahead = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_lookahead = parse_generate_content_stream(
+        sse_signed_lookahead_then_unsigned.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_lookahead),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_lookahead.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Intro <t".to_owned(),
+        }]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_lookahead, &store_lookahead),
+        vec![
+            json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<t" }),
         ]
     );
 }

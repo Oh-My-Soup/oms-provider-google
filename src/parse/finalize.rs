@@ -11,7 +11,10 @@ use oms_contracts::{
 use oms_provider_support::scrub_error_label;
 use serde_json::Value;
 
-use super::{ExplicitIdField, ParseContext, PartState, PendingTurnFinalization, StreamAccumulator};
+use super::{
+    ExplicitIdField, ParseContext, PartState, PendingTurnFinalization, StreamAccumulator,
+    join_pieces, pieces_to_segments,
+};
 use crate::{
     config::PROVIDER_MODULE_ID,
     error::{GoogleError, MalformedCorrelationKind},
@@ -120,18 +123,22 @@ pub(super) fn prepare_turn_finalization(
         let mut assistant_content: Vec<ContentBlock> = Vec::new();
         for part in acc.parts {
             match part {
-                PartState::Text { text, .. } if !text.is_empty() => {
-                    assistant_content.push(ContentBlock::Text { text });
+                PartState::Text { pieces } => {
+                    let text = join_pieces(&pieces);
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Text { text });
+                    }
                 }
-                PartState::Thought { text, .. } if !text.is_empty() => {
-                    assistant_content.push(ContentBlock::Reasoning {
-                        text,
-                        signature: None,
-                    });
+                PartState::Thought { pieces, .. } => {
+                    let text = join_pieces(&pieces);
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Reasoning {
+                            text,
+                            signature: None,
+                        });
+                    }
                 }
-                PartState::Text { .. }
-                | PartState::Thought { .. }
-                | PartState::FunctionCall { .. } => {}
+                PartState::FunctionCall { .. } => {}
             }
         }
 
@@ -170,55 +177,57 @@ pub(super) fn prepare_turn_finalization(
 
     let mut part_index = 0usize;
     for part in acc.parts {
-        let is_sent_back = match &part {
-            PartState::Thought {
-                thought_signature, ..
-            } => thought_signature.is_some(),
-            PartState::Text { .. } | PartState::FunctionCall { .. } => true,
-        };
-        match part {
-            PartState::Thought {
-                text,
-                thought_signature,
-                ..
-            } => {
-                if let Some(ref sig) = thought_signature {
+        let is_sent_back = match part {
+            PartState::Thought { pieces, .. } => {
+                let text = join_pieces(&pieces);
+                let first_sig = pieces
+                    .iter()
+                    .find_map(|piece| piece.thought_signature.clone());
+                let has_sig = first_sig.is_some();
+                if let Some(ref sig) = first_sig {
                     signed_parts.push(GoogleSignedPartRecord {
                         part_index,
                         kind: GoogleSignedPartKind::Thought,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
+                        segments: pieces_to_segments(&pieces),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
                     });
                 }
-                if !text.is_empty() || thought_signature.is_some() {
+                if !text.is_empty() || has_sig {
                     assistant_content.push(ContentBlock::Reasoning {
                         text,
-                        signature: thought_signature,
+                        signature: first_sig,
                     });
                 }
+                has_sig
             }
 
-            PartState::Text {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
+            PartState::Text { pieces } => {
+                let text = join_pieces(&pieces);
+                let first_sig = pieces
+                    .iter()
+                    .find_map(|piece| piece.thought_signature.clone());
+                let has_sig = first_sig.is_some();
+                if let Some(ref sig) = first_sig {
                     signed_parts.push(GoogleSignedPartRecord {
                         part_index,
                         kind: GoogleSignedPartKind::Text,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
+                        segments: pieces_to_segments(&pieces),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
                     });
                 }
-                if !text.is_empty() {
+                let non_empty = !text.is_empty();
+                if non_empty {
                     assistant_content.push(ContentBlock::Text { text });
                 }
+                non_empty || has_sig
             }
 
             PartState::FunctionCall {
@@ -250,6 +259,7 @@ pub(super) fn prepare_turn_finalization(
                         kind: GoogleSignedPartKind::FunctionCall,
                         thought_signature: sig,
                         text: None,
+                        segments: Vec::new(),
                         tool_name: Some(raw_name.clone()),
                         provider_call_id: provider_call_id
                             .as_ref()
@@ -277,8 +287,9 @@ pub(super) fn prepare_turn_finalization(
                 has_host_tool_calls = true;
                 assistant_content.push(ContentBlock::ToolCall(spec.clone()));
                 tool_calls.push(spec);
+                true
             }
-        }
+        };
         part_index = part_index.saturating_add(usize::from(is_sent_back));
     }
 

@@ -90,8 +90,8 @@ pub use quota::{
 };
 pub use replay::{
     GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-    GoogleSignedPartKind, GoogleSignedPartRecord, InMemoryReplayPayloadStore, ReplayPayloadStore,
-    load_verified_payload, store_verified_payload,
+    GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment, InMemoryReplayPayloadStore,
+    ReplayPayloadStore, load_verified_payload, store_verified_payload,
 };
 pub use thinking::{
     GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET, GEMINI_25_FLASH_MAX_THINKING_BUDGET,
