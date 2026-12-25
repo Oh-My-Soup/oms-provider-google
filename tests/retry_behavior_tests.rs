@@ -1604,3 +1604,26 @@ async fn http_and_in_band_rejections_convert_to_typed_sdk_provider_rejected() {
         } if delay == Duration::from_millis(5500)
     ));
 }
+
+#[test]
+fn in_band_error_names_have_the_http_status_of_the_google_api() {
+    for (code, expected) in [
+        ("FAILED_PRECONDITION", 400),
+        ("OUT_OF_RANGE", 400),
+        ("ABORTED", 409),
+        ("ALREADY_EXISTS", 409),
+        ("CANCELLED", 499),
+        ("UNIMPLEMENTED", 501),
+        ("INTERNAL", 500),
+    ] {
+        let error = SdkError::from(GoogleError::ProviderResponseFailed {
+            code: Some(code.to_owned()),
+            message: "refused".to_owned(),
+            retry_after: None,
+        });
+        assert!(
+            matches!(error, SdkError::ProviderRejected { status, .. } if status == expected),
+            "{code}: {error:?}"
+        );
+    }
+}

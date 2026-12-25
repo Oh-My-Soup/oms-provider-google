@@ -10,7 +10,7 @@ use oms_contracts::{
     ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
 };
 use oms_provider_support::{
-    ProjectionOutline, ResponseBody, estimate_plan_tokens,
+    ProjectionOutline, ResponseBody, estimate_plan_tokens, parse_error_json,
     retry::{
         EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
         RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker, classify_http_response,
@@ -462,8 +462,7 @@ pub(crate) fn is_retryable_google_error_code(code: Option<&str>) -> bool {
 }
 
 fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
-    let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
-    parse_google_retry_delay_value(&parsed)
+    parse_google_retry_delay_value(&parse_error_json(body_bytes)?)
 }
 
 pub(crate) fn parse_google_retry_delay_value(parsed: &serde_json::Value) -> Option<Duration> {

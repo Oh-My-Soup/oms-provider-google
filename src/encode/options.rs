@@ -9,7 +9,8 @@ use oms_contracts::{
     ServiceTier, ToolOutcome,
 };
 use oms_provider_support::media::{
-    AllowedImageMime, ImageEncodeError, ImagePayloadResolver, resolve_and_encode_image_ref,
+    AllowedImageMime, ImageEncodeError, ImagePayloadResolver,
+    resolve_and_encode_image_ref_with_limit,
 };
 use serde_json::{Map, Value, json};
 
@@ -24,8 +25,8 @@ pub const MAX_GOOGLE_STOP_SEQUENCES: usize = 5;
 /// Follows Google's 20 MB inline request ceiling for `generateContent` image understanding
 /// (rather than the 100 MB File API upload ceiling), counting wire-encoded base64 bytes and
 /// reserving > 3.2 MB of headroom below 20 MB for prompt text and JSON framing. Images are
-/// budgeted newest-first; once this cap is reached, older images degrade cleanly to
-/// `[image_ref: <mime> <blob_ref>]` placeholder text.
+/// budgeted newest-first. An image that does not fit into the rest of the budget degrades cleanly
+/// to `[image_ref: <mime> <blob_ref>]` placeholder text, and smaller older images are still sent.
 pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Result of resolving one [`ContentBlock::ImageRef`] slot for wire encoding.
@@ -73,10 +74,9 @@ impl RequestImagePlan {
     /// - When `image_resolver` is `Some`:
     ///   - Fails closed on non-content-addressed `BlobRef`s and SHA-256 digest mismatches.
     ///   - Degrades unsupported/disallowed MIME types (including `image/gif` and legacy
-    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, single images
-    ///     exceeding the inline cap, and older images beyond [`MAX_TOTAL_INLINE_IMAGE_BYTES`]
-    ///     (measured in base64-encoded wire bytes) to placeholder text so session history never
-    ///     bricks subsequent turns.
+    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, and images that do
+    ///     not fit into the rest of [`MAX_TOTAL_INLINE_IMAGE_BYTES`] (measured in base64-encoded
+    ///     wire bytes) to placeholder text so session history never bricks subsequent turns.
     pub(super) fn resolve(
         messages: &[CanonicalMessage],
         msg_start_idx: usize,
@@ -155,19 +155,12 @@ impl RequestImagePlan {
         }
 
         let mut encoded_slots = HashMap::with_capacity(slots.len());
-        let mut used_encoded_bytes: usize = 0;
-        let mut budget_exhausted = false;
+        let mut remaining_encoded_bytes = MAX_TOTAL_INLINE_IMAGE_BYTES;
 
-        // Walk newest -> oldest so recent images consume the 16 MiB base64 budget first and older
-        // screenshots degrade cleanly to placeholder text once the cap is reached.
+        // Walk newest -> oldest so recent images consume the 16 MiB base64 budget first. The
+        // resolver gets the rest of the budget as its limit, so an image that does not fit is
+        // neither read nor encoded, and takes nothing from older images.
         for (key, blob_ref, media_type) in slots.into_iter().rev() {
-            if budget_exhausted {
-                encoded_slots.insert(
-                    key,
-                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
-                );
-                continue;
-            }
             let Ok(parsed_mime) = AllowedImageMime::parse(media_type) else {
                 encoded_slots.insert(
                     key,
@@ -183,25 +176,20 @@ impl RequestImagePlan {
                 continue;
             }
 
-            match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
+            let max_raw_bytes = remaining_encoded_bytes / 4 * 3;
+            match resolve_and_encode_image_ref_with_limit(
+                blob_ref,
+                media_type,
+                resolver,
+                max_raw_bytes,
+                None,
+            ) {
                 Ok(encoded) => {
-                    let wire_len = encoded.base64_data().len();
-                    if let Some(next_total) = used_encoded_bytes.checked_add(wire_len) {
-                        if next_total <= MAX_TOTAL_INLINE_IMAGE_BYTES {
-                            used_encoded_bytes = next_total;
-                            encoded_slots.insert(
-                                key,
-                                ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
-                            );
-                            continue;
-                        }
-                    }
-                    budget_exhausted = true;
+                    remaining_encoded_bytes =
+                        remaining_encoded_bytes.saturating_sub(encoded.base64_data().len());
                     encoded_slots.insert(
                         key,
-                        ResolvedImagePart::Placeholder(image_placeholder_text(
-                            blob_ref, media_type,
-                        )),
+                        ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
                     );
                 }
                 Err(

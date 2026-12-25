@@ -710,7 +710,7 @@ fn reject_credential_query_params(url: &Url, context: &str) -> Result<(), Google
             let lower = name.trim().to_ascii_lowercase();
             if is_credential_query_param(&lower) {
                 return Err(GoogleError::InvalidConfig(format!(
-                    "{context} must NOT embed credential query parameter `{lower}`; use SecretHandleId"
+                    "{context} must NOT embed credential query parameters; use SecretHandleId"
                 )));
             }
         }
@@ -718,9 +718,8 @@ fn reject_credential_query_params(url: &Url, context: &str) -> Result<(), Google
     Ok(())
 }
 
+/// Matches every name that ends in `key` or `token`, such as `x-goog-api-key` and `oauth_token`,
+/// because gateways choose their own prefix.
 fn is_credential_query_param(lower_name: &str) -> bool {
-    matches!(
-        lower_name,
-        "key" | "api_key" | "api-key" | "apikey" | "access_token" | "access-token" | "token"
-    )
+    lower_name.ends_with("key") || lower_name.ends_with("token")
 }

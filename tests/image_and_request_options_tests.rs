@@ -1130,6 +1130,47 @@ fn request_wide_inline_image_budget_keeps_newest_and_degrades_oldest_to_placehol
     );
 }
 
+#[test]
+fn an_image_above_the_request_budget_does_not_displace_older_images() {
+    let small = b"\x89PNG\r\n\x1a\nsmall".to_vec();
+    let large = vec![0x33u8; 13 * 1024 * 1024];
+    let small_ref = sha256_blob_ref(&small);
+    let large_ref = sha256_blob_ref(&large);
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(small_ref.clone(), small.clone());
+    resolver.insert(large_ref.clone(), large);
+
+    let image_message = |entry_id: u64, blob_ref: &BlobRef| {
+        user_message(
+            entry_id,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: "image/png".to_owned(),
+            }],
+        )
+    };
+    let plan = sample_plan(vec![
+        image_message(1, &small_ref),
+        image_message(2, &large_ref),
+    ]);
+    let encoded = encode_generate_content_request_with_options(
+        &default_config(),
+        &plan,
+        &EncodeOptions::new().with_image_resolver(&resolver),
+    )
+    .unwrap();
+
+    assert_eq!(
+        encoded.body["contents"][0]["parts"][0]["inlineData"]["data"],
+        json!(encode_base64(&small))
+    );
+    assert_eq!(
+        encoded.body["contents"][1]["parts"][0],
+        json!({ "text": format!("[image_ref: image/png {large_ref}]") })
+    );
+}
+
 // ============================================================================
 // 5. Per-Request `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`)
 // ============================================================================
