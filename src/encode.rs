@@ -39,8 +39,8 @@ pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 pub use self::options::{
-    MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES, effective_cache_retention,
-    effective_service_tier, encode_service_tier,
+    MAX_GOOGLE_REQUEST_IMAGES, MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES,
+    effective_cache_retention, effective_service_tier, encode_service_tier,
 };
 use self::{
     options::{

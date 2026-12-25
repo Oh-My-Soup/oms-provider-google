@@ -34,10 +34,10 @@
 //!   passive HTTP header / `429 QuotaFailure` capture for `oms usage` and `/usage`.
 //! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks
 //!   into native Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts within a 16 MiB
-//!   per-request base64 byte budget (newest first, leaving headroom below Google's 20 MB inline
-//!   request limit), degrading unavailable, oversized, empty, unsupported MIME (`image/gif`,
-//!   etc.), or unconfigured-resolver references to `[image_ref: ...]` placeholder text while
-//!   keeping non-content-addressed refs and digest mismatches fail-closed.
+//!   per-request base64 byte budget and at most 3,600 images (newest first, leaving headroom below
+//!   Google's 20 MB inline request limit), degrading unavailable, oversized, empty, unsupported
+//!   MIME (`image/gif`, etc.), non-content-addressed, or unconfigured-resolver references to
+//!   `[image_ref: ...]` placeholder text while keeping digest mismatches fail-closed.
 //! - **Per-Request `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `SamplingParams` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`)
 //!   into `generationConfig` (enforcing Gemini's 5-stop-sequence limit), `ServiceTier` onto
@@ -70,11 +70,12 @@ pub use config::{
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, EncodedImageBlock,
     ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
-    InMemoryImagePayloadResolver, MAX_GOOGLE_STOP_SEQUENCES, MAX_INLINE_IMAGE_BYTES,
-    MAX_TOTAL_INLINE_IMAGE_BYTES, compute_projection_digest, effective_cache_retention,
-    effective_model, effective_service_tier, encode_function_declaration,
-    encode_generate_content_request, encode_generate_content_request_with_options,
-    encode_service_tier, encode_tool_outcome, validate_image_media_type,
+    InMemoryImagePayloadResolver, MAX_GOOGLE_REQUEST_IMAGES, MAX_GOOGLE_STOP_SEQUENCES,
+    MAX_INLINE_IMAGE_BYTES, MAX_TOTAL_INLINE_IMAGE_BYTES, compute_projection_digest,
+    effective_cache_retention, effective_model, effective_service_tier,
+    encode_function_declaration, encode_generate_content_request,
+    encode_generate_content_request_with_options, encode_service_tier, encode_tool_outcome,
+    validate_image_media_type,
 };
 pub use error::{GoogleError, MalformedCorrelationKind};
 pub use model_rules::{

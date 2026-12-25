@@ -15,7 +15,7 @@ use oms_contracts::{
     ProviderRequestPlan, ProviderTurnResult, ReplayMode, ServiceTier, ThinkingEffort,
 };
 use oms_provider_support::{
-    ProjectionOutline, ResponseBody, estimate_plan_tokens,
+    ProjectionOutline, ResponseBody, estimate_plan_tokens, parse_error_json,
     retry::{
         EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError, RetryPolicy,
         RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker, classify_http_response,
@@ -30,14 +30,14 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        Clock, EpochProvider, GoogleGeminiConfig, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
-        StaticEpochProvider, SystemClock, validate_resolved_endpoint_url,
+        Clock, EpochProvider, EpochSnapshot, GoogleGeminiConfig, LogicalCallIdAllocator,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock, validate_resolved_endpoint_url,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, ImagePayloadResolver,
         effective_model, encode_generate_content_request_with_options,
     },
-    error::{ERROR_FORMAT, GoogleError},
+    error::{ERROR_FORMAT, GoogleError, is_google_context_overflow},
     parse::{
         GenerateContentStreamParser, GoogleStreamGuardsConfig, GoogleStreamHooks, ParseContext,
         StreamFinishError, parse_generate_content_body_with_gate,
@@ -315,6 +315,14 @@ impl GoogleGeminiProvider {
         &self,
         encoded: &EncodedGenerateContentRequest,
     ) -> Result<HttpBrokerRequest, GoogleError> {
+        self.build_http_request_with_epochs(encoded, self.epoch_provider.current_epochs())
+    }
+
+    fn build_http_request_with_epochs(
+        &self,
+        encoded: &EncodedGenerateContentRequest,
+        epochs: EpochSnapshot,
+    ) -> Result<HttpBrokerRequest, GoogleError> {
         validate_resolved_endpoint_url(&encoded.endpoint_url)?;
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -326,8 +334,6 @@ impl GoogleGeminiProvider {
                 "application/json".to_owned()
             },
         );
-
-        let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
             method: "POST".to_owned(),
@@ -446,6 +452,8 @@ impl GoogleGeminiProvider {
 
         let encoded =
             encode_generate_content_request_with_options(&self.config, &plan, &encode_opts)?;
+        // A retry must not run under an authorization that is newer than the turn.
+        let epochs = self.epoch_provider.current_epochs();
         let turn_id = plan.turn_id;
         let retry_policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
@@ -471,7 +479,7 @@ impl GoogleGeminiProvider {
             },
             |_| GoogleError::StreamReceiverClosed,
             |_attempt_num, ack_tracker| {
-                self.execute_single_attempt(&encoded, turn_id, &event_tx, ack_tracker)
+                self.execute_single_attempt(&encoded, epochs, turn_id, &event_tx, ack_tracker)
             },
         )
         .await
@@ -480,6 +488,7 @@ impl GoogleGeminiProvider {
     async fn execute_single_attempt(
         &self,
         encoded: &EncodedGenerateContentRequest,
+        epochs: EpochSnapshot,
         turn_id: oms_contracts::TurnId,
         event_tx: &mpsc::Sender<ProviderEvent>,
         ack_tracker: TurnAckTracker,
@@ -488,7 +497,7 @@ impl GoogleGeminiProvider {
             return PreDeltaAttemptOutcome::FatalError(GoogleError::StreamReceiverClosed);
         }
 
-        let http_req = match self.build_http_request(encoded) {
+        let http_req = match self.build_http_request_with_epochs(encoded, epochs) {
             Ok(req) => req,
             Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
         };
@@ -515,8 +524,11 @@ impl GoogleGeminiProvider {
                 self.record_quota_snapshot(snapshot);
             }
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_body);
+            // `x-should-retry` can mark any status as retryable, but the same prompt is too long
+            // again.
+            let context_overflow = is_google_context_overflow(status, &body_excerpt);
             return match classification {
-                RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                RetryableHttpOutcome::Retryable { retry_after, .. } if !context_overflow => {
                     let effective_retry_after =
                         retry_after.or_else(|| parse_google_retry_delay(&error_body));
                     let error = GoogleError::HttpStatus {
@@ -532,7 +544,9 @@ impl GoogleGeminiProvider {
                         retry_after: effective_retry_after,
                     }
                 }
-                RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                RetryableHttpOutcome::Retryable { .. }
+                | RetryableHttpOutcome::NonRetryable { .. }
+                | RetryableHttpOutcome::Success => {
                     let error = GoogleError::HttpStatus {
                         status,
                         provider_code,
@@ -707,8 +721,7 @@ pub(crate) fn is_retryable_google_error_code(code: Option<&str>) -> bool {
 }
 
 pub(crate) fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
-    let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
-    parse_google_retry_delay_value(&parsed)
+    parse_google_retry_delay_value(&parse_error_json(body_bytes)?)
 }
 
 pub(crate) fn parse_google_retry_delay_value(parsed: &serde_json::Value) -> Option<Duration> {

@@ -2240,6 +2240,14 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
             Some("GatewaySecret"),
         ),
         (
+            "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?x-goog-api-%6bey=EncodedNameSecret",
+            Some("EncodedNameSecret"),
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?oauth_token=OauthSecret",
+            Some("OauthSecret"),
+        ),
+        (
             "https://gateway.example/key=PathSecret/v1beta",
             Some("PathSecret"),
         ),
