@@ -2578,3 +2578,956 @@ async fn harmony_leak_scanner_enforces_commonmark_three_space_fence_indent_limit
         .collect();
     assert_eq!(seen_tokens, vec!["<|end|>".to_owned()]);
 }
+
+fn replay_encoded_model_parts(
+    config: &GoogleGeminiConfig,
+    result: &oms_contracts::ProviderTurnResult,
+    replay_store: &InMemoryReplayPayloadStore,
+) -> Vec<Value> {
+    let mut followup_plan = user_plan(&config.model, "first");
+    followup_plan.turn_id = TurnId::new(2);
+    followup_plan.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: result.assistant_content.clone(),
+        created_at_unix_ms: 1_767_225_600_100,
+        injection_receipts: Vec::new(),
+    });
+    followup_plan.replay_attachments = result.replay_attachments.clone();
+    let encoded = encode_generate_content_request_with_options(
+        config,
+        &followup_plan,
+        &EncodeOptions::new().with_replay_store(replay_store),
+    )
+    .unwrap();
+    encoded.body["contents"][1]["parts"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn healed_thinking_never_coalesces_with_native_signed_thought_parts_in_either_direction() {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"thought-origin-isolation"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // Signed native thought followed by leaked <think> block in a visible text part.
+    let sse_native_then_think = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_native_then_think",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "Native plan.", "thoughtSignature": "SIG_NATIVE" },
+                        { "text": "<think>leaked reasoning</think>Visible answer." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let store_native_first = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_native_first = parse_generate_content_stream(
+        sse_native_then_think.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_native_first),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_native_first.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Native plan.".to_owned(),
+                signature: Some("SIG_NATIVE".to_owned()),
+            },
+            ContentBlock::Reasoning {
+                text: "leaked reasoning".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Visible answer.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_native_first, &store_native_first),
+        vec![
+            json!({ "thought": true, "text": "Native plan.", "thoughtSignature": "SIG_NATIVE" }),
+            json!({ "text": "Visible answer." }),
+        ]
+    );
+
+    // Signed native thought followed by leaked Harmony analysis block in a visible text part.
+    let sse_native_then_harmony = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_native_then_harmony",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "Native plan.", "thoughtSignature": "SIG_NATIVE" },
+                        { "text": "<|channel|>analysis<|message|>leaked harmony<|end|><|start|>assistant<|channel|>final<|message|>Clean answer." }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let store_harmony = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_harmony = parse_generate_content_stream(
+        sse_native_then_harmony.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_harmony),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_harmony.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Native plan.".to_owned(),
+                signature: Some("SIG_NATIVE".to_owned()),
+            },
+            ContentBlock::Reasoning {
+                text: "leaked harmony".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Clean answer.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_harmony, &store_harmony),
+        vec![
+            json!({ "thought": true, "text": "Native plan.", "thoughtSignature": "SIG_NATIVE" }),
+            json!({ "text": "Clean answer." }),
+        ]
+    );
+
+    // Symmetric direction: healed <think> followed in the next chunk by a signed native thought.
+    let sse_healed_then_signed_native = concat!(
+        "data: {\"responseId\":\"gem_healed_then_native\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>leaked reasoning</think>\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_healed_then_native\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Native thought.\",\"thoughtSignature\":\"SIG_NATIVE\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_healed_then_native\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Final reply.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_healed_first = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_healed_first = parse_generate_content_stream(
+        sse_healed_then_signed_native.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_healed_first),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_healed_first.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "leaked reasoning".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "Native thought.".to_owned(),
+                signature: Some("SIG_NATIVE".to_owned()),
+            },
+            ContentBlock::Text {
+                text: "Final reply.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_healed_first, &store_healed_first),
+        vec![
+            json!({ "thought": true, "text": "Native thought.", "thoughtSignature": "SIG_NATIVE" }),
+            json!({ "text": "Final reply." }),
+        ]
+    );
+
+    // Multi-chunk native thought following an unterminated healed <think> coalesces only with
+    // itself and never attaches its signature onto leaked text.
+    let sse_unterminated_healed_then_split_native = concat!(
+        "data: {\"responseId\":\"gem_split_native\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>leaked draft\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_split_native\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Native part one \"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_split_native\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"part two.\",\"thoughtSignature\":\"SIG_SPLIT\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_split = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_split = parse_generate_content_stream(
+        sse_unterminated_healed_then_split_native.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_split),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_split.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "leaked draft".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "Native part one part two.".to_owned(),
+                signature: Some("SIG_SPLIT".to_owned()),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_split, &store_split),
+        vec![json!({
+            "thought": true,
+            "text": "Native part one part two.",
+            "thoughtSignature": "SIG_SPLIT"
+        })]
+    );
+}
+
+#[tokio::test]
+async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signature_boundaries() {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"buffered-part-boundaries"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // Signed part followed by an unsigned distinct part whose entire prefix is held back by the
+    // healer must never coalesce into the signed part at EOF flush.
+    for buffered_prefix in ["<", "<t", "`", "~~~"] {
+        let sse = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_buf_unsigned_second",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "Signed", "thoughtSignature": "SIG_1" },
+                            { "text": buffered_prefix }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let store = InMemoryReplayPayloadStore::new();
+        let (tx, _rx) = mpsc::channel(32);
+        let res = parse_generate_content_stream(
+            sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            Some(&store),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res.assistant_content,
+            vec![
+                ContentBlock::Text {
+                    text: "Signed".to_owned(),
+                },
+                ContentBlock::Text {
+                    text: buffered_prefix.to_owned(),
+                },
+            ],
+            "prefix={buffered_prefix:?}"
+        );
+        assert_eq!(
+            replay_encoded_model_parts(&config, &res, &store),
+            vec![
+                json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
+                json!({ "text": buffered_prefix }),
+            ],
+            "prefix={buffered_prefix:?}"
+        );
+    }
+
+    // Unsigned part followed by a signed distinct part starting with held-back bytes must keep the
+    // signature strictly on the second part.
+    let sse_unsigned_then_signed_buf = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_buf_signed_second",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Unsigned" },
+                        { "text": "<t", "thoughtSignature": "SIG_2" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let store_signed_second = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_signed_second = parse_generate_content_stream(
+        sse_unsigned_then_signed_buf.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_signed_second),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_signed_second, &store_signed_second),
+        vec![
+            json!({ "text": "Unsigned" }),
+            json!({ "text": "<t", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // Unsigned part followed by a signed distinct part carrying only a stripped Harmony channel
+    // header must attach the signature to a fresh empty part, never onto the unsigned first part.
+    let sse_unsigned_then_harmony_sig = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_buf_harmony_sig",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Unsigned" },
+                        { "text": "<|channel|>final", "thoughtSignature": "SIG_2" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let store_harmony_sig = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_harmony_sig = parse_generate_content_stream(
+        sse_unsigned_then_harmony_sig.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_harmony_sig),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_harmony_sig, &store_harmony_sig),
+        vec![
+            json!({ "text": "Unsigned" }),
+            json!({ "text": "", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // Across streaming chunks: signed first part + buffered second part followed by continuation
+    // chunk must emit "<test" as its own unsigned second part, never merging into signed first.
+    let sse_cross_chunk_unsigned = concat!(
+        "data: {\"responseId\":\"gem_cross_chunk_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Signed\",\"thoughtSignature\":\"SIG_1\"},{\"text\":\"<t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cross_chunk_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"est\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_cross_unsigned = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_cross_unsigned = parse_generate_content_stream(
+        sse_cross_chunk_unsigned.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_cross_unsigned),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_cross_unsigned, &store_cross_unsigned),
+        vec![
+            json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<test" }),
+        ]
+    );
+
+    // Across streaming chunks when the continuation carries its own thoughtSignature: the buffered
+    // second part combines into "<test" under SIG_2 without colliding with the signed first part.
+    let sse_cross_chunk_signed = concat!(
+        "data: {\"responseId\":\"gem_cross_chunk_signed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Signed\",\"thoughtSignature\":\"SIG_1\"},{\"text\":\"<t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cross_chunk_signed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"est\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_cross_signed = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_cross_signed = parse_generate_content_stream(
+        sse_cross_chunk_signed.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_cross_signed),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_cross_signed, &store_cross_signed),
+        vec![
+            json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<test", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // Across streaming chunks when a trailing empty text carrier supplies SIG_2 while the second
+    // part still has held-back healer bytes: SIG_2 binds to "<t", not to the unsigned first part.
+    let sse_cross_chunk_empty_sig = concat!(
+        "data: {\"responseId\":\"gem_cross_empty_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Unsigned\"},{\"text\":\"<t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cross_empty_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_cross_empty = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_cross_empty = parse_generate_content_stream(
+        sse_cross_chunk_empty_sig.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_cross_empty),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_cross_empty, &store_cross_empty),
+        vec![
+            json!({ "text": "Unsigned" }),
+            json!({ "text": "<t", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_rate_limit_errors_with_retry_info_do_not_fabricate_exhausted_quota_snapshots() {
+    let now_ms = 1_767_225_600_000_u64;
+    let affinity = ProviderAccountAffinity::new("acct-transient-overload").unwrap();
+
+    // Transient non-429 gRPC/REST errors with RetryInfo and no rate-limit headers must return None
+    // instead of fabricating a 100%-exhausted QuotaFailureError snapshot.
+    for (status_code, rpc_status) in [
+        (503_u16, "UNAVAILABLE"),
+        (504_u16, "DEADLINE_EXCEEDED"),
+        (409_u16, "ABORTED"),
+    ] {
+        let body = json!({
+            "error": {
+                "code": status_code,
+                "status": rpc_status,
+                "message": "Transient backend overload",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "5s"
+                }]
+            }
+        });
+        let raw_body = serde_json::to_vec(&body).unwrap();
+
+        assert_eq!(
+            parse_google_quota_error_body(
+                &raw_body,
+                &BTreeMap::new(),
+                affinity.clone(),
+                now_ms,
+                status_code,
+            ),
+            None,
+            "status={status_code} rpc_status={rpc_status} must not fabricate QuotaFailureError"
+        );
+
+        // When healthy rate-limit headers accompany the transient error, preserve the header
+        // snapshot verbatim without upgrading status to Exhausted or 100% utilization.
+        let healthy_headers = BTreeMap::from([
+            ("x-ratelimit-limit-requests".to_owned(), "100".to_owned()),
+            ("x-ratelimit-remaining-requests".to_owned(), "85".to_owned()),
+        ]);
+        let header_snap = parse_google_quota_error_body(
+            &raw_body,
+            &healthy_headers,
+            affinity.clone(),
+            now_ms,
+            status_code,
+        )
+        .expect("healthy rate-limit headers should still be preserved");
+        assert_eq!(header_snap.source, GoogleQuotaSource::ResponseHeaders);
+        assert_eq!(header_snap.status, GoogleQuotaStatus::Ok);
+        assert!(!header_snap.is_exhausted());
+        assert_eq!(header_snap.max_used_pct(), Some(15.0));
+
+        // When only Retry-After header accompanies a non-429 error, keep non-exhausted Warning
+        // with unknown utilization rather than fabricated 100% exhaustion.
+        let retry_headers = BTreeMap::from([("retry-after".to_owned(), "3".to_owned())]);
+        let retry_snap = parse_google_quota_error_body(
+            &raw_body,
+            &retry_headers,
+            affinity.clone(),
+            now_ms,
+            status_code,
+        )
+        .expect("Retry-After header should still be parsed");
+        assert_eq!(retry_snap.source, GoogleQuotaSource::ResponseHeaders);
+        assert_eq!(retry_snap.status, GoogleQuotaStatus::Warning);
+        assert!(!retry_snap.is_exhausted());
+        assert_eq!(retry_snap.max_used_pct(), None);
+    }
+
+    // Genuine HTTP 429 carrying only RetryInfo (or non-429 carrying explicit RESOURCE_EXHAUSTED or
+    // QuotaFailure violations) still produces an Exhausted QuotaFailureError snapshot.
+    let retry_only_429 = json!({
+        "error": {
+            "code": 429,
+            "message": "Rate limited",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "7s"
+            }]
+        }
+    });
+    let snap_429 = parse_google_quota_error_body(
+        &serde_json::to_vec(&retry_only_429).unwrap(),
+        &BTreeMap::new(),
+        affinity.clone(),
+        now_ms,
+        429,
+    )
+    .expect("HTTP 429 with RetryInfo must still record Exhausted QuotaFailureError");
+    assert_eq!(snap_429.source, GoogleQuotaSource::QuotaFailureError);
+    assert_eq!(snap_429.status, GoogleQuotaStatus::Exhausted);
+    assert_eq!(snap_429.retry_after_ms, Some(7_000));
+
+    let explicit_violation_503 = json!({
+        "error": {
+            "code": 503,
+            "status": "UNAVAILABLE",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{
+                    "quotaId": "RequestsPerMinute",
+                    "quotaValue": "60"
+                }]
+            }]
+        }
+    });
+    let snap_violation = parse_google_quota_error_body(
+        &serde_json::to_vec(&explicit_violation_503).unwrap(),
+        &BTreeMap::new(),
+        affinity,
+        now_ms,
+        503,
+    )
+    .expect("explicit QuotaFailure violations must still record Exhausted");
+    assert_eq!(snap_violation.source, GoogleQuotaSource::QuotaFailureError);
+    assert_eq!(snap_violation.status, GoogleQuotaStatus::Exhausted);
+
+    // End-to-end provider flow: a transient 503 UNAVAILABLE with RetryInfo during retry must not
+    // poison last_quota_snapshot or notify quota_observer with a fabricated Exhausted snapshot.
+    let clock = Arc::new(FixedClock::new(now_ms));
+    let observed = Arc::new(Mutex::new(Vec::<GoogleQuotaSnapshot>::new()));
+    let observed_writer = Arc::clone(&observed);
+    let overload_503_body = json!({
+        "error": {
+            "code": 503,
+            "status": "UNAVAILABLE",
+            "message": "Service temporarily overloaded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "1s"
+            }]
+        }
+    });
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(sse_ok_with_headers(
+            "gem_healthy_turn",
+            "Healthy",
+            BTreeMap::from([
+                ("x-ratelimit-limit-requests".to_owned(), "100".to_owned()),
+                ("x-ratelimit-remaining-requests".to_owned(), "80".to_owned()),
+            ]),
+        )),
+        Ok(HttpBrokerResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&overload_503_body).unwrap(),
+            final_url: format!(
+                "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+            ),
+            redirect_count: 0,
+        }),
+        Ok(sse_ok_with_headers(
+            "gem_recovered_turn",
+            "Recovered",
+            BTreeMap::new(),
+        )),
+    ]));
+    let provider = GoogleGeminiProvider::new(
+        base_config("gemini-2.5-flash").with_retry_policy(
+            RetryPolicy::default()
+                .with_max_attempts(2)
+                .with_base_delay(Duration::from_millis(25)),
+        ),
+        broker,
+    )
+    .unwrap()
+    .with_clock(clock)
+    .with_quota_observer(Arc::new(move |snapshot| {
+        observed_writer.lock().unwrap().push(snapshot.clone());
+    }));
+
+    let (tx_first, _rx_first) = mpsc::channel(16);
+    provider
+        .stream_turn_typed(user_plan("gemini-2.5-flash", "turn one"), tx_first)
+        .await
+        .unwrap();
+
+    let (tx_second, _rx_second) = mpsc::channel(16);
+    let recovered = provider
+        .stream_turn_typed(user_plan("gemini-2.5-flash", "turn two"), tx_second)
+        .await
+        .unwrap();
+    assert_eq!(recovered.finish_reason, ProviderFinishReason::Stop);
+
+    let snapshots = observed.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].source, GoogleQuotaSource::ResponseHeaders);
+    assert_eq!(snapshots[0].status, GoogleQuotaStatus::Ok);
+    assert_eq!(snapshots[0].max_used_pct(), Some(20.0));
+    assert_eq!(provider.last_quota_snapshot(), Some(snapshots[0].clone()));
+}
+
+#[tokio::test]
+async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even_without_healer() {
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"harmony-scanner-part-reset"),
+        compatibility_key: base_config("gemini-2.5-flash").compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    let guard_modes = [
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamGuardsConfig::new().with_stream_heal(None),
+    ];
+
+    for guards in guard_modes {
+        // Unclosed code fence in part 0 must not suppress on_harmony_leak in part 1.
+        let sse_unclosed_fence = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_fence_part_reset",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "```rust\nlet sample = 1;" },
+                            { "text": "<|start|>assistant" }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let leaks_writer = Arc::clone(&leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse_unclosed_fence.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            guards,
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                leaks_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !leaks.lock().unwrap().is_empty(),
+            "unclosed fence in part 0 must not suppress Harmony leak in part 1 (healer={:?})",
+            guards.stream_heal.is_some()
+        );
+
+        // Trailing partial prefix "<|st" in part 0 must not join with "art|>" in separate part 1.
+        let sse_split_parts_tail = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_tail_part_reset",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "prefix <|st" },
+                            { "text": "art|> suffix" }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let spurious_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let spurious_writer = Arc::clone(&spurious_leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse_split_parts_tail.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            guards,
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                spurious_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            spurious_leaks.lock().unwrap().is_empty(),
+            "partial Harmony prefix must not concatenate across separate text parts (healer={:?})",
+            guards.stream_heal.is_some()
+        );
+
+        // Partial fence line prefix "```" in part 0 must not merge with "\n" in part 1 to open a
+        // fence and hide a Harmony leak.
+        let sse_line_prefix_reset = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_line_prefix_reset",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "```" },
+                            { "text": "\n<|start|>assistant" }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let prefix_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let prefix_writer = Arc::clone(&prefix_leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse_line_prefix_reset.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            guards,
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                prefix_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !prefix_leaks.lock().unwrap().is_empty(),
+            "line_prefix must reset across text part boundaries (healer={:?})",
+            guards.stream_heal.is_some()
+        );
+
+        // Unclosed fence before a functionCall or conflicting thoughtSignature resets scanner.
+        let sse_across_call = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_fence_before_call",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "```rust\nunclosed" },
+                            { "functionCall": { "id": "fc_reset", "name": "read_file", "args": { "path": "a.rs" } } },
+                            { "text": "<|start|>assistant" }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let call_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let call_writer = Arc::clone(&call_leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse_across_call.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            guards,
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                call_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !call_leaks.lock().unwrap().is_empty(),
+            "scanner must reset before functionCall (healer={:?})",
+            guards.stream_heal.is_some()
+        );
+
+        let sse_sig_conflict_fence = concat!(
+            "data: {\"responseId\":\"gem_sig_fence\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```rust\\nunclosed\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+            "data: {\"responseId\":\"gem_sig_fence\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|start|>assistant\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let sig_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let sig_writer = Arc::clone(&sig_leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse_sig_conflict_fence.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            guards,
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                sig_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !sig_leaks.lock().unwrap().is_empty(),
+            "scanner must reset on conflicting thoughtSignature (healer={:?})",
+            guards.stream_heal.is_some()
+        );
+    }
+
+    // Non-coalescing native thought boundaries reset thinking_harmony_scanner: unclosed fence in
+    // thought part 0 does not mask part 1, and split prefixes across distinct thought parts or
+    // conflicting signatures do not fabricate a spurious leak.
+    let sse_thought_fence_reset = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_thought_fence_reset",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "```rust\nunclosed" },
+                        { "thought": true, "text": "<|start|>assistant" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let thought_fence_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+    let thought_fence_writer = Arc::clone(&thought_fence_leaks);
+    let (tx, _rx) = mpsc::channel(16);
+    parse_generate_content_stream_with_guards(
+        sse_thought_fence_reset.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+            thought_fence_writer.lock().unwrap().push(leak.clone());
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(!thought_fence_leaks.lock().unwrap().is_empty());
+
+    let sse_thought_split_non_coalescing = concat!(
+        "data: {\"responseId\":\"gem_thought_sig_split\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"<|st\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_thought_sig_split\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"art|>\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let thought_spurious = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+    let thought_spurious_writer = Arc::clone(&thought_spurious);
+    let (tx, _rx) = mpsc::channel(16);
+    parse_generate_content_stream_with_guards(
+        sse_thought_split_non_coalescing.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+            thought_spurious_writer.lock().unwrap().push(leak.clone());
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(thought_spurious.lock().unwrap().is_empty());
+
+    // Coalescing native thought deltas across chunks continue detecting split Harmony tokens.
+    let sse_thought_split_coalescing = concat!(
+        "data: {\"responseId\":\"gem_thought_coalesce\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"<|st\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_thought_coalesce\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"art|>\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let thought_coalesced_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+    let thought_coalesced_writer = Arc::clone(&thought_coalesced_leaks);
+    let (tx, _rx) = mpsc::channel(16);
+    parse_generate_content_stream_with_guards(
+        sse_thought_split_coalescing.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+            thought_coalesced_writer.lock().unwrap().push(leak.clone());
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(!thought_coalesced_leaks.lock().unwrap().is_empty());
+
+    // Cross-origin thought boundaries (healed -> native and native -> healed) also reset
+    // thinking_harmony_scanner so an unclosed fence in one never suppresses leaks in the other.
+    for sse_cross_origin in [
+        concat!(
+            "data: {\"responseId\":\"gem_healed_fence_native_leak\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>```rust\\nunclosed</think>\"}]}}]}\n\n",
+            "data: {\"responseId\":\"gem_healed_fence_native_leak\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"<|start|>assistant\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        ),
+        concat!(
+            "data: {\"responseId\":\"gem_native_fence_healed_leak\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"```rust\\nunclosed\"}]}}]}\n\n",
+            "data: {\"responseId\":\"gem_native_fence_healed_leak\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think><|start|>assistant</think>\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        ),
+    ] {
+        let cross_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+        let cross_writer = Arc::clone(&cross_leaks);
+        let (tx, _rx) = mpsc::channel(16);
+        parse_generate_content_stream_with_guards(
+            sse_cross_origin.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            GoogleStreamGuardsConfig::default(),
+            GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+                cross_writer.lock().unwrap().push(leak.clone());
+            })),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !cross_leaks.lock().unwrap().is_empty(),
+            "cross-origin thought boundary must reset thinking_harmony_scanner"
+        );
+    }
+}
