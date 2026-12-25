@@ -1,43 +1,243 @@
-//! Multimodal `ImageRef` wire encoding, tool-output image extraction, and Wave 0
-//! [`ModelRequestOptions`] mapping for Google Gemini `GenerateContent` requests
-//! (RFC-0001 §4.4 Slot 1, `CS-34`, `CS-37`).
+//! Multimodal `ImageRef` wire encoding, request-wide image byte budgeting, tool-output
+//! formatting, and [`ModelRequestOptions`] mapping for Google Gemini `GenerateContent`
+//! requests (RFC-0001 §4.4 Slot 1, `CS-34`, `CS-37`, `CS-85`).
+
+use std::collections::HashMap;
 
 use oms_contracts::{
-    BlobRef, ContentBlock, ModelRequestOptions, SamplingParams, ServiceTier, ToolOutcome,
+    BlobRef, CanonicalMessage, ContentBlock, MessageRole, ModelRequestOptions, SamplingParams,
+    ServiceTier, ToolOutcome,
 };
 use oms_provider_support::media::{
-    ImageEncodeError, ImagePayloadResolver, resolve_and_encode_image_ref, validate_image_media_type,
+    AllowedImageMime, ImageEncodeError, ImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
+    resolve_and_encode_image_ref,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{config::GoogleGeminiConfig, error::GoogleError};
 
-/// Resolve and encode a canonical `ImageRef` into a native Gemini `inlineData` part object:
-/// `{"inlineData": {"mimeType": ..., "data": ...}}`.
+/// Maximum number of `stopSequences` accepted by the Google Gemini `GenerateContent` API.
+pub const MAX_GOOGLE_STOP_SEQUENCES: usize = 5;
+
+/// Total raw byte budget across all inline `inlineData` images in a single Gemini request (`CS-37`).
 ///
-/// Fails closed on unsupported MIME types, missing resolvers/payloads, empty payloads,
-/// SHA-256 digest mismatches, or payloads exceeding `MAX_INLINE_IMAGE_BYTES`.
-pub(super) fn encode_image_ref_part(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<Value, GoogleError> {
-    let Some(resolver) = image_resolver else {
-        let _ = validate_image_media_type(media_type)?;
-        return Err(GoogleError::ImageEncode(ImageEncodeError::MissingPayload {
-            blob_ref: blob_ref.clone(),
-        }));
+/// Images are budgeted newest-first; once this cap is reached, older images degrade cleanly to
+/// `[image_ref: <mime> <blob_ref>]` placeholder text so long sessions stay within Gemini's
+/// 20 MB request payload limit.
+pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = MAX_INLINE_IMAGE_BYTES;
+
+/// Result of resolving one [`ContentBlock::ImageRef`] slot for wire encoding.
+#[derive(Debug, Clone)]
+pub(super) enum ResolvedImagePart {
+    /// Resolved native Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` part.
+    Inline(Value),
+    /// Placeholder text used when no resolver is configured, the blob is unavailable/oversized,
+    /// the image format is unsupported by Gemini (such as `image/gif`), or the request-wide
+    /// image budget has been filled by newer images.
+    Placeholder(String),
+}
+
+impl ResolvedImagePart {
+    /// Convert into a Gemini content `parts` entry (`inlineData` or `{"text": ...}`).
+    pub(super) fn into_content_part(self) -> Value {
+        match self {
+            Self::Inline(part) => part,
+            Self::Placeholder(text) => json!({ "text": text }),
+        }
+    }
+}
+
+/// Stable coordinate of an [`ContentBlock::ImageRef`] inside `plan.messages`:
+/// `(message_index, block_index, optional_tool_output_sub_block_index)`.
+pub(super) type ImageSlotKey = (usize, usize, Option<usize>);
+
+/// Pre-resolved multimodal image table enforcing [`MAX_TOTAL_INLINE_IMAGE_BYTES`] newest-first.
+pub(super) struct RequestImagePlan {
+    resolved: HashMap<ImageSlotKey, ResolvedImagePart>,
+}
+
+impl RequestImagePlan {
+    /// Resolve all [`ContentBlock::ImageRef`] occurrences from `msg_start_idx..` newest-first.
+    ///
+    /// - When `image_resolver` is `None`, every image degrades to `[image_ref: ...]` placeholder
+    ///   text so sessions remain operable without a configured resolver.
+    /// - When `image_resolver` is `Some`:
+    ///   - Fails closed on disallowed/injected MIME types, empty payloads, non-content-addressed
+    ///     `BlobRef`s, and SHA-256 digest mismatches.
+    ///   - Degrades `image/gif` (not supported by Gemini), missing/evicted blobs, single images
+    ///     larger than [`MAX_INLINE_IMAGE_BYTES`], and older images beyond
+    ///     [`MAX_TOTAL_INLINE_IMAGE_BYTES`] to placeholder text so session history never bricks
+    ///     subsequent turns.
+    pub(super) fn resolve(
+        messages: &[CanonicalMessage],
+        msg_start_idx: usize,
+        image_resolver: Option<&dyn ImagePayloadResolver>,
+    ) -> Result<Self, GoogleError> {
+        let Some(resolver) = image_resolver else {
+            return Ok(Self {
+                resolved: HashMap::new(),
+            });
+        };
+
+        let mut slots: Vec<(ImageSlotKey, &BlobRef, &str)> = Vec::new();
+        for (msg_idx, msg) in messages.iter().enumerate().skip(msg_start_idx) {
+            match msg.role {
+                MessageRole::System | MessageRole::Developer | MessageRole::User => {
+                    for (block_idx, block) in msg.content.iter().enumerate() {
+                        match block {
+                            ContentBlock::ImageRef {
+                                blob_ref,
+                                media_type,
+                            } => slots.push(((msg_idx, block_idx, None), blob_ref, media_type)),
+                            ContentBlock::ToolResult(result) => {
+                                collect_tool_outcome_image_slots(
+                                    msg_idx,
+                                    block_idx,
+                                    &result.outcome,
+                                    &mut slots,
+                                );
+                            }
+                            ContentBlock::Text { .. }
+                            | ContentBlock::Reasoning { .. }
+                            | ContentBlock::ToolCall(_)
+                            | ContentBlock::ArtifactRef { .. }
+                            | ContentBlock::Redacted { .. } => {}
+                        }
+                    }
+                }
+                MessageRole::Assistant => {
+                    for (block_idx, block) in msg.content.iter().enumerate() {
+                        if let ContentBlock::ImageRef {
+                            blob_ref,
+                            media_type,
+                        } = block
+                        {
+                            slots.push(((msg_idx, block_idx, None), blob_ref, media_type));
+                        }
+                    }
+                }
+                MessageRole::Tool => {
+                    for (block_idx, block) in msg.content.iter().enumerate() {
+                        if let ContentBlock::ToolResult(result) = block {
+                            collect_tool_outcome_image_slots(
+                                msg_idx,
+                                block_idx,
+                                &result.outcome,
+                                &mut slots,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut encoded_slots = HashMap::with_capacity(slots.len());
+        let mut used_bytes: usize = 0;
+        let mut budget_exhausted = false;
+
+        // Walk newest -> oldest so recent images consume the 20 MiB budget first and older
+        // screenshots degrade cleanly to placeholder text once the cap is reached.
+        for (key, blob_ref, media_type) in slots.into_iter().rev() {
+            let parsed_mime = AllowedImageMime::parse(media_type)?;
+            if parsed_mime == AllowedImageMime::Gif || budget_exhausted {
+                encoded_slots.insert(
+                    key,
+                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
+                );
+                continue;
+            }
+
+            match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
+                Ok(encoded) => {
+                    if let Some(next_total) = used_bytes.checked_add(encoded.raw_byte_len()) {
+                        if next_total <= MAX_TOTAL_INLINE_IMAGE_BYTES {
+                            used_bytes = next_total;
+                            encoded_slots.insert(
+                                key,
+                                ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
+                            );
+                            continue;
+                        }
+                    }
+                    budget_exhausted = true;
+                    encoded_slots.insert(
+                        key,
+                        ResolvedImagePart::Placeholder(image_placeholder_text(
+                            blob_ref, media_type,
+                        )),
+                    );
+                }
+                Err(
+                    ImageEncodeError::MissingPayload { .. }
+                    | ImageEncodeError::PayloadTooLarge { .. },
+                ) => {
+                    encoded_slots.insert(
+                        key,
+                        ResolvedImagePart::Placeholder(image_placeholder_text(
+                            blob_ref, media_type,
+                        )),
+                    );
+                }
+                Err(
+                    err @ (ImageEncodeError::UnsupportedMediaType { .. }
+                    | ImageEncodeError::EmptyPayload { .. }
+                    | ImageEncodeError::NotContentAddressed { .. }
+                    | ImageEncodeError::DigestMismatch(_)),
+                ) => return Err(GoogleError::ImageEncode(err)),
+            }
+        }
+
+        Ok(Self {
+            resolved: encoded_slots,
+        })
+    }
+
+    /// Look up the resolved part for `key`, falling back to placeholder text when absent
+    /// (for example when no `ImagePayloadResolver` was configured).
+    pub(super) fn get(
+        &self,
+        key: ImageSlotKey,
+        blob_ref: &BlobRef,
+        media_type: &str,
+    ) -> ResolvedImagePart {
+        self.resolved.get(&key).cloned().unwrap_or_else(|| {
+            ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type))
+        })
+    }
+}
+
+fn collect_tool_outcome_image_slots<'a>(
+    msg_idx: usize,
+    block_idx: usize,
+    outcome: &'a ToolOutcome,
+    out: &mut Vec<(ImageSlotKey, &'a BlobRef, &'a str)>,
+) {
+    let ToolOutcome::Completed { output } = outcome else {
+        return;
     };
-    let encoded = resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?;
-    Ok(encoded.to_google_inline_data_block())
+    for (sub_idx, block) in output.content_blocks.iter().enumerate() {
+        if let ContentBlock::ImageRef {
+            blob_ref,
+            media_type,
+        } = block
+        {
+            out.push(((msg_idx, block_idx, Some(sub_idx)), blob_ref, media_type));
+        }
+    }
+}
+
+/// Canonical placeholder text emitted when an `ImageRef` cannot be sent inline.
+pub(super) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> String {
+    format!("[image_ref: {media_type} {blob_ref}]")
 }
 
 /// Format collected text segments and fallback `details_json` into Gemini's
 /// `functionResponse.response` JSON object (`{"output": ...}` or `{"error": "<non-empty>"}`).
-pub(super) fn format_completed_tool_response(
+fn format_completed_tool_response(
     text_segments: &[String],
     details_json: &Value,
     is_error: bool,
+    inline_image_count: usize,
 ) -> Value {
     let joined = text_segments.join("\n");
     let text_value = if !joined.trim().is_empty() {
@@ -46,6 +246,10 @@ pub(super) fn format_completed_tool_response(
         serde_json::to_string(details_json).unwrap_or_else(|_| "{}".to_owned())
     } else if is_error {
         "tool execution failed".to_owned()
+    } else if inline_image_count == 1 {
+        "Returned 1 image.".to_owned()
+    } else if inline_image_count > 1 {
+        format!("Returned {inline_image_count} images.")
     } else {
         String::new()
     };
@@ -61,73 +265,158 @@ pub(super) fn format_completed_tool_response(
     }
 }
 
-/// Encode a canonical [`ToolOutcome`] into Gemini's `functionResponse.response` JSON object plus
-/// any resolved native `inlineData` parts for [`ContentBlock::ImageRef`] blocks inside
-/// [`ToolOutcome::Completed`].
+/// Single implementation encoding a canonical [`ToolOutcome`] into Gemini's
+/// `functionResponse.response` JSON object plus any resolved native `inlineData` parts (`CS-85`).
 ///
-/// Fails closed via [`encode_image_ref_part`] whenever a tool output contains a
-/// [`ContentBlock::ImageRef`] that fails MIME allowlist validation, payload resolution, size
-/// bounds, or SHA-256 integrity checks.
-pub(super) fn encode_tool_outcome_with_images(
+/// When `next_image_label` is `Some`, each resolved inline image receives a sequential `[image N]`
+/// label embedded both in `response.output` and paired with its returned `inlineData` part so
+/// older Gemini models (which lack `functionResponse.parts`) can correlate images delivered in a
+/// separate follow-up `user` turn.
+pub(super) fn encode_tool_outcome_parts(
     outcome: &ToolOutcome,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<(Value, Vec<Value>), GoogleError> {
-    let ToolOutcome::Completed { output } = outcome else {
-        return Ok((super::encode_tool_outcome(outcome), Vec::new()));
-    };
-
-    let has_images = output
-        .content_blocks
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ImageRef { .. }));
-    if !has_images {
-        return Ok((super::encode_tool_outcome(outcome), Vec::new()));
-    }
-
-    let mut text_segments: Vec<String> = Vec::new();
-    let mut inline_image_parts: Vec<Value> = Vec::new();
-    for block in &output.content_blocks {
-        match block {
-            ContentBlock::Text { text } => text_segments.push(text.clone()),
-            ContentBlock::Redacted { reason, .. } => {
-                text_segments.push(format!("[redacted: {reason}]"));
+    mut resolve_image: impl FnMut(usize, &BlobRef, &str) -> ResolvedImagePart,
+    mut next_image_label: Option<&mut usize>,
+) -> (Value, Vec<(Option<String>, Value)>) {
+    match outcome {
+        ToolOutcome::Completed { output } => {
+            let mut text_segments: Vec<String> = Vec::new();
+            let mut inline_images: Vec<(Option<String>, Value)> = Vec::new();
+            for (sub_idx, block) in output.content_blocks.iter().enumerate() {
+                match block {
+                    ContentBlock::Text { text } => text_segments.push(text.clone()),
+                    ContentBlock::Redacted { reason, .. } => {
+                        text_segments.push(format!("[redacted: {reason}]"));
+                    }
+                    ContentBlock::ArtifactRef {
+                        blob_ref,
+                        media_type,
+                        label,
+                    } => {
+                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
+                        text_segments.push(format!("[artifact: {display} ({media_type})]"));
+                    }
+                    ContentBlock::ImageRef {
+                        blob_ref,
+                        media_type,
+                    } => match resolve_image(sub_idx, blob_ref, media_type) {
+                        ResolvedImagePart::Placeholder(placeholder) => {
+                            text_segments.push(placeholder);
+                        }
+                        ResolvedImagePart::Inline(inline_part) => {
+                            if let Some(counter) = next_image_label.as_deref_mut() {
+                                *counter += 1;
+                                let label = format!("[image {counter}]");
+                                text_segments.push(label.clone());
+                                inline_images.push((Some(label), inline_part));
+                            } else {
+                                inline_images.push((None, inline_part));
+                            }
+                        }
+                    },
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_) => {}
+                }
             }
-            ContentBlock::ArtifactRef {
-                blob_ref,
-                media_type,
-                label,
-            } => {
-                let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                text_segments.push(format!("[artifact: {display} ({media_type})]"));
-            }
-            ContentBlock::ImageRef {
-                blob_ref,
-                media_type,
-            } => {
-                inline_image_parts.push(encode_image_ref_part(
-                    blob_ref,
-                    media_type,
-                    image_resolver,
-                )?);
-            }
-            ContentBlock::Reasoning { .. }
-            | ContentBlock::ToolCall(_)
-            | ContentBlock::ToolResult(_) => {}
+            let response_obj = format_completed_tool_response(
+                &text_segments,
+                &output.details_json,
+                output.is_error,
+                inline_images.len(),
+            );
+            (response_obj, inline_images)
+        }
+        ToolOutcome::Failed {
+            error_code,
+            message,
+            retryable,
+        } => {
+            let non_empty = if message.trim().is_empty() {
+                "tool execution failed"
+            } else {
+                message.as_str()
+            };
+            let code = if error_code.trim().is_empty() {
+                "tool_failed"
+            } else {
+                error_code.as_str()
+            };
+            (
+                json!({
+                    "error": non_empty,
+                    "status": "failed",
+                    "error_code": code,
+                    "retryable": retryable,
+                }),
+                Vec::new(),
+            )
+        }
+        ToolOutcome::Denied {
+            reason,
+            hard_denial,
+        } => {
+            let non_empty = if reason.trim().is_empty() {
+                "tool execution denied"
+            } else {
+                reason.as_str()
+            };
+            (
+                json!({
+                    "error": non_empty,
+                    "status": "denied",
+                    "hard_denial": hard_denial,
+                }),
+                Vec::new(),
+            )
+        }
+        ToolOutcome::Cancelled {
+            reason,
+            non_execution_proven,
+        } => {
+            let non_empty = if reason.trim().is_empty() {
+                "tool execution cancelled"
+            } else {
+                reason.as_str()
+            };
+            (
+                json!({
+                    "error": non_empty,
+                    "status": "cancelled",
+                    "non_execution_proven": non_execution_proven,
+                }),
+                Vec::new(),
+            )
+        }
+        ToolOutcome::OutcomeUnknown {
+            reason,
+            last_observed_state,
+        } => {
+            let non_empty = if reason.trim().is_empty() {
+                "tool execution outcome unknown"
+            } else {
+                reason.as_str()
+            };
+            (
+                json!({
+                    "error": non_empty,
+                    "status": "outcome_unknown",
+                    "last_observed_state": last_observed_state,
+                }),
+                Vec::new(),
+            )
         }
     }
-
-    let response_obj =
-        format_completed_tool_response(&text_segments, &output.details_json, output.is_error);
-    Ok((response_obj, inline_image_parts))
 }
 
 /// Build Gemini `generationConfig` combining static provider defaults with per-request
 /// [`SamplingParams`] overrides (`temperature`, `topP`, `topK`, `maxOutputTokens`,
 /// `stopSequences`) and `thinkingConfig`.
+///
+/// Rejects more than [`MAX_GOOGLE_STOP_SEQUENCES`] (5) stop sequences fail-closed.
 pub(super) fn build_generation_config(
     config: &GoogleGeminiConfig,
     model_options: Option<&ModelRequestOptions>,
-) -> Option<Value> {
+) -> Result<Option<Value>, GoogleError> {
     let sampling = model_options.and_then(|opts| opts.sampling.as_ref());
     let mut cfg = Map::new();
 
@@ -150,6 +439,12 @@ pub(super) fn build_generation_config(
         .map(SamplingParams::stop_sequences)
         .filter(|sequences| !sequences.is_empty())
     {
+        if stop_sequences.len() > MAX_GOOGLE_STOP_SEQUENCES {
+            return Err(GoogleError::InvalidConfig(format!(
+                "Google Gemini accepts at most {MAX_GOOGLE_STOP_SEQUENCES} stop sequences, got {}",
+                stop_sequences.len()
+            )));
+        }
         cfg.insert("stopSequences".to_owned(), json!(stop_sequences));
     }
 
@@ -172,9 +467,9 @@ pub(super) fn build_generation_config(
     }
 
     if cfg.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(Value::Object(cfg))
+        Ok(Some(Value::Object(cfg)))
     }
 }
 

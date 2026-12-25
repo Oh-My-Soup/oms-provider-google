@@ -136,7 +136,8 @@ impl From<GoogleError> for SdkError {
             GoogleError::ImageEncode(img_err) => match img_err {
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
-                | ImageEncodeError::PayloadTooLarge { .. } => {
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
                     Self::InvalidArgument(img_err.to_string())
                 }
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),

@@ -2,25 +2,20 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R13, R19, B4, B5).
 
-use std::{
-    collections::BTreeMap,
-    future::{Future, poll_fn},
-    pin::pin,
-    sync::Arc,
-    task::Poll,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
     CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
 };
 use oms_provider_support::{
     ProjectionOutline, ResponseBody, estimate_plan_tokens,
     retry::{
-        PreDeltaAttemptOutcome, PreDeltaRetryError, RetryPolicy, RetryableHttpOutcome,
-        classify_http_response, evaluate_empty_completion_retry, execute_pre_delta_with_retry,
+        EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
+        RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker, classify_http_response,
+        classify_turn_completion, is_retryable_http_status, is_retryable_sdk_error,
+        run_pre_delta_turn,
     },
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
@@ -37,8 +32,8 @@ use crate::{
     },
     error::{ERROR_FORMAT, GoogleError},
     parse::{
-        GenerateContentStreamParser, ParseContext, PendingTurnFinalization,
-        parse_generate_content_body_pending,
+        GenerateContentStreamParser, ParseContext, StreamFinishError,
+        parse_generate_content_body_with_gate,
     },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
@@ -111,13 +106,6 @@ impl GoogleGeminiProvider {
     /// Supply an explicit [`ReplayPayloadStore`] for verbatim `thoughtSignature` and correlation blobs.
     pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
         self.replay_store = store;
-        self
-    }
-
-    /// Override the bounded pre-delta [`RetryPolicy`] used for transient HTTP errors and benign
-    /// empty completions.
-    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
-        self.config.retry_policy = retry_policy;
         self
     }
 
@@ -225,7 +213,7 @@ impl GoogleGeminiProvider {
             .await
     }
 
-    /// Execute a streaming provider turn with Wave 0 [`ModelRequestOptions`] returning the
+    /// Execute a streaming provider turn with per-request [`ModelRequestOptions`] returning the
     /// strongly typed [`GoogleError`].
     pub async fn stream_turn_with_options_typed(
         &self,
@@ -250,38 +238,41 @@ impl GoogleGeminiProvider {
         let turn_id = plan.turn_id;
         let retry_policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
+        let sleeper = TokioRetrySleeper;
 
-        let outcome = execute_pre_delta_with_retry(
+        run_pre_delta_turn(
             &retry_policy,
             &cancel,
             self.clock.as_ref(),
-            |delay| sleep_until_delay_or_closed(delay, &event_tx),
-            |_attempt_num| self.execute_single_attempt(&encoded, turn_id, &retry_policy, &event_tx),
-        )
-        .await;
-
-        match outcome {
-            Ok(pending) => pending.commit(&event_tx).await,
-            Err(PreDeltaRetryError::Attempt(error)) => Err(error),
-            Err(PreDeltaRetryError::Cancelled) => {
-                if event_tx.is_closed() {
-                    Err(GoogleError::StreamReceiverClosed)
-                } else {
-                    Err(GoogleError::Broker(SdkError::Cancelled(
-                        "provider turn cancelled during pre-delta retry".to_owned(),
-                    )))
+            &sleeper,
+            &event_tx,
+            |retry_err| match retry_err {
+                PreDeltaRetryError::Attempt(error) => error,
+                PreDeltaRetryError::Cancelled => {
+                    if event_tx.is_closed() {
+                        GoogleError::StreamReceiverClosed
+                    } else {
+                        GoogleError::Broker(SdkError::Cancelled(
+                            "provider turn cancelled during pre-delta retry".to_owned(),
+                        ))
+                    }
                 }
-            }
-        }
+            },
+            |_| GoogleError::StreamReceiverClosed,
+            |_attempt_num, ack_tracker| {
+                self.execute_single_attempt(&encoded, turn_id, &event_tx, ack_tracker)
+            },
+        )
+        .await
     }
 
     async fn execute_single_attempt(
         &self,
         encoded: &EncodedGenerateContentRequest,
         turn_id: oms_contracts::TurnId,
-        retry_policy: &RetryPolicy,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> PreDeltaAttemptOutcome<PendingTurnFinalization, GoogleError> {
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, GoogleError> {
         if event_tx.is_closed() {
             return PreDeltaAttemptOutcome::FatalError(GoogleError::StreamReceiverClosed);
         }
@@ -298,15 +289,11 @@ impl GoogleGeminiProvider {
 
         let status = response.status;
         if !(200..300).contains(&status) {
-            let classification = classify_http_response(
-                status,
-                &response.headers,
-                self.clock.now_unix_ms(),
-                retry_policy,
-            );
+            let classification =
+                classify_http_response(status, &response.headers, self.clock.now_unix_ms());
             let body = ResponseBody::new(response);
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+            let error_body = body.read_error_body().await;
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_body);
             let error = GoogleError::HttpStatus {
                 status,
                 provider_code,
@@ -314,10 +301,12 @@ impl GoogleGeminiProvider {
             };
             return match classification {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
+                    let effective_retry_after =
+                        retry_after.or_else(|| parse_google_retry_delay(&error_body));
                     PreDeltaAttemptOutcome::RetryableError {
                         error,
                         emitted_any_delta: false,
-                        retry_after,
+                        retry_after: effective_retry_after,
                     }
                 }
                 RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
@@ -341,102 +330,177 @@ impl GoogleGeminiProvider {
             Err(error) => return classify_broker_error(error, false),
         };
 
-        let pending = if is_sse {
+        let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
+        let result = if is_sse {
             let mut parser = GenerateContentStreamParser::default();
             loop {
                 match body.next_chunk().await {
                     Ok(Some(chunk)) => {
                         match parser
-                            .push_chunk(&chunk, &parse_ctx, &self.logical_call_ids, event_tx)
+                            .push_chunk_with_gate(
+                                &chunk,
+                                &parse_ctx,
+                                &self.logical_call_ids,
+                                &mut gate,
+                            )
                             .await
                         {
                             Ok(true) => break,
                             Ok(false) => {}
-                            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+                            Err(error) => {
+                                return classify_parse_error(error, gate.emitted_any_delta());
+                            }
                         }
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        return classify_broker_error(error, parser.emitted_any_delta());
+                        return classify_broker_error(error, gate.emitted_any_delta());
                     }
                 }
             }
             match parser
-                .finish_pending(&parse_ctx, &self.logical_call_ids, replay_store, event_tx)
+                .finish_with_gate(&parse_ctx, &self.logical_call_ids, replay_store, &mut gate)
                 .await
             {
-                Ok(pending) => pending,
-                Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+                Ok(result) => result,
+                Err(StreamFinishError::PrematureEof(error)) => {
+                    return PreDeltaAttemptOutcome::RetryableError {
+                        error,
+                        emitted_any_delta: gate.emitted_any_delta(),
+                        retry_after: None,
+                    };
+                }
+                Err(StreamFinishError::Fatal(error)) => {
+                    return classify_parse_error(error, gate.emitted_any_delta());
+                }
             }
         } else {
             let json = match body.read_to_end().await {
                 Ok(json) => json,
                 Err(error) => return classify_broker_error(error, false),
             };
-            match parse_generate_content_body_pending(
+            match parse_generate_content_body_with_gate(
                 &json,
                 &parse_ctx,
                 &self.logical_call_ids,
                 replay_store,
-                event_tx,
+                &mut gate,
             )
             .await
             {
-                Ok(pending) => pending,
-                Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
+                Ok(result) => result,
+                Err(error) => return classify_parse_error(error, gate.emitted_any_delta()),
             }
         };
 
-        let empty_decision = evaluate_empty_completion_retry(
-            &pending.result,
-            pending.emitted_any_delta,
-            0,
-            Duration::ZERO,
-            retry_policy,
-            0.0,
-        );
-        if empty_decision.should_retry() {
-            PreDeltaAttemptOutcome::EmptyCompletion {
-                emitted_any_delta: pending.emitted_any_delta,
-                result: pending,
-            }
-        } else {
-            PreDeltaAttemptOutcome::Completed(pending)
-        }
+        classify_turn_completion(result, gate)
     }
 }
 
 fn classify_broker_error(
     error: SdkError,
     emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<PendingTurnFinalization, GoogleError> {
-    if matches!(error, SdkError::TimedOut(_) | SdkError::ConnectionLost(_)) {
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, GoogleError> {
+    if is_retryable_sdk_error(&error) {
+        let retry_after = match &error {
+            SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+            _ => None,
+        };
         PreDeltaAttemptOutcome::RetryableError {
             error: GoogleError::Broker(error),
             emitted_any_delta,
-            retry_after: None,
+            retry_after,
         }
     } else {
         PreDeltaAttemptOutcome::FatalError(GoogleError::Broker(error))
     }
 }
 
-async fn sleep_until_delay_or_closed(delay: Duration, event_tx: &mpsc::Sender<ProviderEvent>) {
-    if event_tx.is_closed() {
-        return;
+fn classify_parse_error(
+    error: GoogleError,
+    emitted_any_delta: bool,
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, GoogleError> {
+    if !emitted_any_delta {
+        if let GoogleError::ProviderResponseFailed { ref code, .. } = error {
+            if is_retryable_google_error_code(code.as_deref()) {
+                return PreDeltaAttemptOutcome::RetryableError {
+                    error,
+                    emitted_any_delta: false,
+                    retry_after: None,
+                };
+            }
+        }
     }
-    let mut sleep_fut = pin!(tokio::time::sleep(delay));
-    let mut closed_fut = pin!(event_tx.closed());
-    poll_fn(|context| {
-        if closed_fut.as_mut().poll(context).is_ready() {
-            return Poll::Ready(());
+    PreDeltaAttemptOutcome::FatalError(error)
+}
+
+fn is_retryable_google_error_code(code: Option<&str>) -> bool {
+    let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    if let Ok(status) = raw.parse::<u16>() {
+        return is_retryable_http_status(status);
+    }
+    matches!(
+        raw.to_ascii_uppercase().as_str(),
+        "UNAVAILABLE" | "RESOURCE_EXHAUSTED" | "INTERNAL" | "DEADLINE_EXCEEDED" | "OVERLOADED"
+    )
+}
+
+fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
+    let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
+    let details = parsed.pointer("/error/details")?.as_array()?;
+    for detail in details {
+        let is_retry_info = detail
+            .get("@type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|ty| ty.ends_with("google.rpc.RetryInfo"));
+        if !is_retry_info {
+            continue;
         }
-        if sleep_fut.as_mut().poll(context).is_ready() {
-            return Poll::Ready(());
+        if let Some(delay_str) = detail.get("retryDelay").and_then(serde_json::Value::as_str) {
+            if let Some(delay) = parse_protobuf_duration_seconds(delay_str) {
+                return Some(delay);
+            }
         }
-        Poll::Pending
-    })
-    .await;
+    }
+    None
+}
+
+fn parse_protobuf_duration_seconds(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_suffix('s')?;
+    if numeric.is_empty() || numeric.starts_with('-') || numeric.starts_with('+') {
+        return None;
+    }
+    let (secs_str, frac_str) = match numeric.split_once('.') {
+        Some((secs, frac)) => (secs, Some(frac)),
+        None => (numeric, None),
+    };
+    if secs_str.is_empty() && frac_str.is_none_or(str::is_empty) {
+        return None;
+    }
+    let secs = if secs_str.is_empty() {
+        0u64
+    } else {
+        if !secs_str.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        secs_str.parse::<u64>().ok()?
+    };
+    let nanos = if let Some(frac) = frac_str {
+        if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let mut padded = [b'0'; 9];
+        for (dst, src) in padded.iter_mut().zip(frac.bytes()) {
+            *dst = src;
+        }
+        std::str::from_utf8(&padded).ok()?.parse::<u32>().ok()?
+    } else {
+        0u32
+    };
+    Some(Duration::new(secs, nanos))
 }
 
 #[async_trait]
@@ -464,11 +528,10 @@ impl Provider for GoogleGeminiProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_with_options_typed(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

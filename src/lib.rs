@@ -21,11 +21,13 @@
 //!   (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` honoring `Retry-After`) and benign empty
 //!   completions strictly before any observable assistant delta is emitted downstream.
 //! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks
-//!   fail-closed via [`oms_provider_support::media::resolve_and_encode_image_ref`] into native
-//!   Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts.
-//! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//!   into native Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts within a 20 MiB
+//!   per-request byte budget (newest first), degrading unavailable, oversized, `image/gif`, or
+//!   unconfigured-resolver references to `[image_ref: ...]` placeholder text.
+//! - **Per-Request `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `SamplingParams` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`)
-//!   into `generationConfig` and `ServiceTier` onto `serviceTier`.
+//!   into `generationConfig` (enforcing Gemini's 5-stop-sequence limit) and `ServiceTier` onto
+//!   `serviceTier`.
 //! - **Safety / Recitation / Prompt-Block Isolation**: Isolates `SAFETY`, `RECITATION`,
 //!   `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
 //!   `ProviderEvent::RefusalDiagnostic` rather than canonical user-visible replay.
@@ -35,6 +37,7 @@
 pub mod config;
 pub mod encode;
 pub mod error;
+pub mod model_rules;
 pub mod parse;
 pub mod provider;
 pub mod replay;
@@ -45,16 +48,21 @@ pub use config::{
     GOOGLE_GEMINI_API_FAMILY, GoogleAuthMode, GoogleGeminiConfig, GoogleThinkingConfig,
     GoogleThinkingLevel, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_MODEL_ID_LEN,
     PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock,
-    model_family, resolve_google_endpoint, validate_model_id,
+    default_google_retry_policy, model_family, resolve_google_endpoint, validate_model_id,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, EncodedImageBlock,
     ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
-    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, compute_projection_digest,
-    effective_model, encode_function_declaration, encode_generate_content_request,
+    InMemoryImagePayloadResolver, MAX_GOOGLE_STOP_SEQUENCES, MAX_INLINE_IMAGE_BYTES,
+    MAX_TOTAL_INLINE_IMAGE_BYTES, compute_projection_digest, effective_model,
+    encode_function_declaration, encode_generate_content_request,
     encode_generate_content_request_with_options, encode_tool_outcome, validate_image_media_type,
 };
 pub use error::{GoogleError, MalformedCorrelationKind};
+pub use model_rules::{
+    GoogleModelCapabilities, MODEL_RULES, model_capabilities,
+    model_supports_function_response_parts,
+};
 pub use parse::{
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, ParseContext, is_sse_response,
     parse_generate_content_body, parse_generate_content_stream,

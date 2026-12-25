@@ -10,7 +10,7 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
-use oms_provider_support::scrub_error_label;
+use oms_provider_support::{EventGate, scrub_error_label};
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -28,8 +28,8 @@ use crate::{
 mod finish;
 mod stream;
 
-pub(crate) use stream::GenerateContentStreamParser;
 pub use stream::parse_generate_content_stream;
+pub(crate) use stream::{GenerateContentStreamParser, StreamFinishError};
 
 use self::finish::{
     aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
@@ -123,7 +123,6 @@ fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<GoogleSignedSegment> {
 #[derive(Debug, Default)]
 struct StreamAccumulator {
     acknowledged: bool,
-    emitted_any_delta: bool,
     response_id: Option<String>,
     finish_reason: Option<String>,
     prompt_block_reason: Option<String>,
@@ -141,36 +140,12 @@ impl StreamAccumulator {
     }
 }
 
-/// Validated turn result with deferred terminal [`ProviderEvent`]s held until the retry loop
-/// decides whether to commit this attempt or discard a benign empty completion (`R9`, `R13`).
-#[derive(Debug)]
-pub(crate) struct PendingTurnFinalization {
-    pub(crate) result: ProviderTurnResult,
-    pub(crate) emitted_any_delta: bool,
-    pending_events: Vec<ProviderEvent>,
-}
-
-impl PendingTurnFinalization {
-    /// Emit all deferred terminal events (`RequestAcknowledged` if not already emitted,
-    /// `RefusalDiagnostic` / `ToolCallProposed`, `UsageUpdate`, `ReplayAttachmentProduced`, and
-    /// `Completed`) and return the finalized [`ProviderTurnResult`].
-    pub(crate) async fn commit(
-        self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, GoogleError> {
-        for event in self.pending_events {
-            send_event(event_tx, event).await?;
-        }
-        Ok(self.result)
-    }
-}
-
 async fn process_sse_data(
     data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<bool, GoogleError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -183,7 +158,7 @@ async fn process_sse_data(
     let chunk: Value = serde_json::from_str(trimmed).map_err(|error| {
         GoogleError::MalformedResponse(format!("invalid Gemini SSE JSON chunk: {error}"))
     })?;
-    ingest_chunk(acc, &chunk, ctx, id_alloc, event_tx).await?;
+    ingest_chunk(acc, &chunk, ctx, id_alloc, gate).await?;
     Ok(false)
 }
 
@@ -196,19 +171,17 @@ pub async fn parse_generate_content_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
-    parse_generate_content_body_pending(json_bytes, ctx, id_alloc, replay_store, event_tx)
-        .await?
-        .commit(event_tx)
-        .await
+    let mut gate = EventGate::passthrough(event_tx);
+    parse_generate_content_body_with_gate(json_bytes, ctx, id_alloc, replay_store, &mut gate).await
 }
 
-pub(crate) async fn parse_generate_content_body_pending(
+pub(crate) async fn parse_generate_content_body_with_gate(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<PendingTurnFinalization, GoogleError> {
+    gate: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, GoogleError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(GoogleError::MalformedResponse(format!(
             "Google Gemini JSON body length {} exceeds maximum allowed {} bytes",
@@ -223,11 +196,11 @@ pub(crate) async fn parse_generate_content_body_pending(
     let mut acc = StreamAccumulator::default();
     match &payload {
         Value::Object(_) => {
-            ingest_chunk(&mut acc, &payload, ctx, id_alloc, event_tx).await?;
+            ingest_chunk(&mut acc, &payload, ctx, id_alloc, gate).await?;
         }
         Value::Array(chunks) => {
             for chunk in chunks {
-                ingest_chunk(&mut acc, chunk, ctx, id_alloc, event_tx).await?;
+                ingest_chunk(&mut acc, chunk, ctx, id_alloc, gate).await?;
             }
         }
         _ => {
@@ -243,7 +216,7 @@ pub(crate) async fn parse_generate_content_body_pending(
         ));
     }
 
-    prepare_turn_finalization(acc, ctx, replay_store)
+    finalize_turn(acc, ctx, replay_store, gate).await
 }
 
 async fn ingest_chunk(
@@ -251,7 +224,7 @@ async fn ingest_chunk(
     chunk: &Value,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     if !chunk.is_object() {
         return Err(GoogleError::MalformedResponse(
@@ -273,6 +246,7 @@ async fn ingest_chunk(
     {
         acc.response_id = Some(resp_id.to_owned());
     }
+    ensure_acknowledged(acc, ctx, gate).await?;
 
     // Check `promptFeedback.blockReason` (prompt-level safety/policy block).
     if let Some(pf) = chunk.get("promptFeedback") {
@@ -306,7 +280,7 @@ async fn ingest_chunk(
             .and_then(Value::as_array)
         {
             for (part_idx, part) in parts_arr.iter().enumerate() {
-                ingest_part(acc, part, part_idx == 0, ctx, id_alloc, event_tx).await?;
+                ingest_part(acc, part, part_idx == 0, id_alloc, gate).await?;
             }
         }
         if let Some(reason) = candidate
@@ -325,9 +299,8 @@ async fn ingest_part(
     acc: &mut StreamAccumulator,
     part: &Value,
     allow_coalesce: bool,
-    ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     let thought_sig = part
         .get("thoughtSignature")
@@ -363,16 +336,14 @@ async fn ingest_part(
 
         if let Ok(args_str) = serde_json::to_string(&arguments_json) {
             if !args_str.is_empty() && args_str != "{}" {
-                ensure_acknowledged(acc, ctx, event_tx).await?;
-                send_event(
-                    event_tx,
+                send_gate_event(
+                    gate,
                     ProviderEvent::ToolCallArgumentsDelta {
                         logical_call_id,
                         delta_json: args_str,
                     },
                 )
                 .await?;
-                acc.emitted_any_delta = true;
             }
         }
 
@@ -392,15 +363,13 @@ async fn ingest_part(
     if is_thought {
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
         if !piece.is_empty() {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
-            send_event(
-                event_tx,
+            send_gate_event(
+                gate,
                 ProviderEvent::ReasoningDelta {
                     delta: piece.to_owned(),
                 },
             )
             .await?;
-            acc.emitted_any_delta = true;
         }
 
         // Keep consecutive streamed thought chunks inside one logical Reasoning block while
@@ -426,15 +395,13 @@ async fn ingest_part(
     // 3. Ordinary visible `text` part (may also carry a verbatim `thoughtSignature`).
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
         if !piece.is_empty() {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
-            send_event(
-                event_tx,
+            send_gate_event(
+                gate,
                 ProviderEvent::TextDelta {
                     delta: piece.to_owned(),
                 },
             )
             .await?;
-            acc.emitted_any_delta = true;
         }
 
         if allow_coalesce {
@@ -456,21 +423,14 @@ async fn ingest_part(
     Ok(())
 }
 
-fn prepare_turn_finalization(
+async fn finalize_turn(
     acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<PendingTurnFinalization, GoogleError> {
+    gate: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, GoogleError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
-    let emitted_any_delta = acc.emitted_any_delta;
-    let mut pending_events = Vec::new();
-    if !acc.acknowledged {
-        pending_events.push(ProviderEvent::RequestAcknowledged {
-            response_id: acc.response_id.clone(),
-            acknowledged_at_unix_ms: ctx.now_unix_ms,
-        });
-    }
 
     // ------------------------------------------------------------------------
     // Safety / Recitation / Prompt-Block / Malformed-Function-Call Isolation:
@@ -488,12 +448,16 @@ fn prepare_turn_finalization(
                 |detail| format!("Prompt blocked ({block_reason}): {detail}"),
             );
 
-        pending_events.push(ProviderEvent::RefusalDiagnostic {
-            message: msg,
-            provider_code: Some(block_reason.clone()),
-        });
+        send_gate_event(
+            gate,
+            ProviderEvent::RefusalDiagnostic {
+                message: msg,
+                provider_code: Some(block_reason.clone()),
+            },
+        )
+        .await?;
         if has_usage {
-            pending_events.push(ProviderEvent::UsageUpdate(usage));
+            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -505,23 +469,23 @@ fn prepare_turn_finalization(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        pending_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(PendingTurnFinalization {
-            result,
-            emitted_any_delta,
-            pending_events,
-        });
+        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     if let Some(ref reason) = acc.finish_reason {
         if is_safety_or_refusal_finish_reason(reason) {
             let msg = format!("Gemini response isolated due to finishReason={reason}");
-            pending_events.push(ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: Some(reason.clone()),
-            });
+            send_gate_event(
+                gate,
+                ProviderEvent::RefusalDiagnostic {
+                    message: msg,
+                    provider_code: Some(reason.clone()),
+                },
+            )
+            .await?;
             if has_usage {
-                pending_events.push(ProviderEvent::UsageUpdate(usage));
+                send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
             }
 
             let finish_reason = if is_malformed_finish_reason(reason) {
@@ -539,12 +503,8 @@ fn prepare_turn_finalization(
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            pending_events.push(ProviderEvent::Completed(result.clone()));
-            return Ok(PendingTurnFinalization {
-                result,
-                emitted_any_delta,
-                pending_events,
-            });
+            send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+            return Ok(result);
         }
     }
 
@@ -575,7 +535,7 @@ fn prepare_turn_finalization(
         }
 
         if has_usage {
-            pending_events.push(ProviderEvent::UsageUpdate(usage));
+            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -587,12 +547,8 @@ fn prepare_turn_finalization(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        pending_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(PendingTurnFinalization {
-            result,
-            emitted_any_delta,
-            pending_events,
-        });
+        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     // ------------------------------------------------------------------------
@@ -725,13 +681,13 @@ fn prepare_turn_finalization(
         part_index += usize::from(is_sent_back);
     }
 
-    // Batch passed B4 validation cleanly: queue ToolCallProposed in canonical order.
+    // Batch passed B4 validation cleanly: emit ToolCallProposed in canonical order.
     for spec in &tool_calls {
-        pending_events.push(ProviderEvent::ToolCallProposed(spec.clone()));
+        send_gate_event(gate, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        pending_events.push(ProviderEvent::UsageUpdate(usage));
+        send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let replay_attachments = build_replay_attachments(
@@ -742,7 +698,7 @@ fn prepare_turn_finalization(
         replay_store,
     )?;
     for att in &replay_attachments {
-        pending_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
+        send_gate_event(gate, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
@@ -757,12 +713,8 @@ fn prepare_turn_finalization(
         continuation: None,
     };
 
-    pending_events.push(ProviderEvent::Completed(result.clone()));
-    Ok(PendingTurnFinalization {
-        result,
-        emitted_any_delta,
-        pending_events,
-    })
+    send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+    Ok(result)
 }
 
 /// Strictly enforce RFC-0001 B4 on all `functionCall` parts in the batch:
@@ -923,12 +875,12 @@ fn build_replay_attachments(
 async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        send_event(
-            event_tx,
+        send_gate_event(
+            gate,
             ProviderEvent::RequestAcknowledged {
                 response_id: acc.response_id.clone(),
                 acknowledged_at_unix_ms: ctx.now_unix_ms,
@@ -939,12 +891,11 @@ async fn ensure_acknowledged(
     Ok(())
 }
 
-async fn send_event(
-    event_tx: &mpsc::Sender<ProviderEvent>,
+async fn send_gate_event(
+    gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), GoogleError> {
-    event_tx
-        .send(event)
+    gate.send(event)
         .await
         .map_err(|_| GoogleError::StreamReceiverClosed)
 }
