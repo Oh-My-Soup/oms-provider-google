@@ -2461,3 +2461,229 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
         ])
     );
 }
+
+#[tokio::test]
+async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
+    let has_proposed_tool = |events: &[ProviderEvent]| {
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+    };
+    let has_replay_attachment = |events: &[ProviderEvent]| {
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ReplayAttachmentProduced(_)))
+    };
+
+    let tool_call_part = json!({
+        "functionCall": {
+            "id": "fc_aborted_1",
+            "name": "read_file",
+            "args": { "path": "a.rs" }
+        },
+        "thoughtSignature": "sig_call"
+    });
+
+    // Positive controls: STOP, MAX_TOKENS, CONTINUATION, and a missing finishReason
+    // allow host tool calls to be proposed and executed.
+    for reason in ["STOP", "MAX_TOKENS", "CONTINUATION"] {
+        let body = sse_body(&[json!({
+            "responseId": "gem_allowed",
+            "candidates": [{
+                "content": { "parts": [tool_call_part.clone()] },
+                "finishReason": reason
+            }]
+        })]);
+        let (result, events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]).await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::ToolCalls,
+            "{reason}"
+        );
+        assert_eq!(reply.tool_calls.len(), 1, "{reason}");
+        assert!(has_proposed_tool(&events), "{reason}");
+    }
+
+    // Missing finishReason in both non-streaming JSON and `[DONE]`-terminated SSE allows tool calls.
+    let missing_reason_json = json!({
+        "responseId": "gem_missing_json",
+        "candidates": [{
+            "content": { "parts": [tool_call_part.clone()] }
+        }]
+    });
+    let (json_res, json_events) = run_chunks(
+        200,
+        Some("application/json"),
+        vec![Ok(missing_reason_json.to_string().into_bytes())],
+    )
+    .await;
+    let json_reply = json_res.unwrap();
+    assert_eq!(json_reply.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(json_reply.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&json_events));
+
+    let missing_reason_sse = format!("data: {missing_reason_json}\n\ndata: [DONE]\n\n");
+    let (sse_res, sse_events) = run_chunks(
+        200,
+        Some("text/event-stream"),
+        vec![Ok(missing_reason_sse.into_bytes())],
+    )
+    .await;
+    let sse_reply = sse_res.unwrap();
+    assert_eq!(sse_reply.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(sse_reply.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&sse_events));
+
+    // Broken-off replies suppress all tool calls and replay attachments while keeping arrived
+    // text and unsigned reasoning and reporting ProviderFinishReason::Error.
+    for reason in [
+        "OTHER",
+        "LANGUAGE",
+        "TOO_MANY_TOOL_CALLS",
+        "UNEXPECTED_ABORT",
+    ] {
+        let sse_frames = [
+            json!({
+                "responseId": "gem_broken_sse",
+                "candidates": [{
+                    "content": { "parts": [
+                        { "thought": true, "text": "Checking file", "thoughtSignature": "sig_thought" },
+                        { "text": "Partial reply" }
+                    ] }
+                }]
+            }),
+            json!({
+                "responseId": "gem_broken_sse",
+                "candidates": [{
+                    "content": { "parts": [tool_call_part.clone()] },
+                    "finishReason": reason
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 50,
+                    "candidatesTokenCount": 12,
+                    "thoughtsTokenCount": 8,
+                    "totalTokenCount": 70
+                }
+            }),
+        ];
+        let (result, events) = run_chunks(
+            200,
+            Some("text/event-stream"),
+            vec![Ok(sse_body(&sse_frames).into_bytes())],
+        )
+        .await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "sse {reason}"
+        );
+        assert!(reply.tool_calls.is_empty(), "sse {reason}");
+        assert!(reply.replay_attachments.is_empty(), "sse {reason}");
+        assert_eq!(
+            reply.assistant_content,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Checking file".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Partial reply".to_owned(),
+                },
+            ],
+            "sse {reason}"
+        );
+        assert!(!has_proposed_tool(&events), "sse {reason}");
+        assert!(!has_replay_attachment(&events), "sse {reason}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::UsageUpdate(_))),
+            "sse {reason}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Completed(_))),
+            "sse {reason}"
+        );
+
+        // Non-streaming JSON body with the same broken-off finishReason also suppresses tool calls.
+        let json_payload = json!({
+            "responseId": "gem_broken_json",
+            "candidates": [{
+                "content": { "parts": [
+                    { "thought": true, "text": "Checking file", "thoughtSignature": "sig_thought" },
+                    { "text": "Partial reply" },
+                    tool_call_part.clone()
+                ] },
+                "finishReason": reason
+            }]
+        });
+        let (result, events) = run_chunks(
+            200,
+            Some("application/json"),
+            vec![Ok(json_payload.to_string().into_bytes())],
+        )
+        .await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "json {reason}"
+        );
+        assert!(reply.tool_calls.is_empty(), "json {reason}");
+        assert!(reply.replay_attachments.is_empty(), "json {reason}");
+        assert_eq!(
+            reply.assistant_content,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Checking file".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Partial reply".to_owned(),
+                },
+            ],
+            "json {reason}"
+        );
+        assert!(!has_proposed_tool(&events), "json {reason}");
+        assert!(!has_replay_attachment(&events), "json {reason}");
+
+        // A malformed or empty-name function call on a broken-off reply is also suppressed
+        // cleanly without failing batch correlation validation.
+        let broken_malformed = sse_body(&[json!({
+            "responseId": "gem_broken_bad_call",
+            "candidates": [{
+                "content": { "parts": [
+                    { "text": "Halfway" },
+                    { "functionCall": { "id": "", "name": "", "args": {} } }
+                ] },
+                "finishReason": reason
+            }]
+        })]);
+        let (result, events) = run_chunks(
+            200,
+            Some("text/event-stream"),
+            vec![Ok(broken_malformed.into_bytes())],
+        )
+        .await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "malformed call {reason}"
+        );
+        assert!(reply.tool_calls.is_empty(), "malformed call {reason}");
+        assert_eq!(
+            reply.assistant_content,
+            vec![ContentBlock::Text {
+                text: "Halfway".to_owned(),
+            }],
+            "malformed call {reason}"
+        );
+        assert!(!has_proposed_tool(&events), "malformed call {reason}");
+    }
+}

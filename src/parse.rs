@@ -467,6 +467,45 @@ async fn finalize_turn(
         }
     }
 
+    // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
+    // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
+    // or produces replay attachments.
+    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        for part in acc.parts {
+            match part {
+                PartState::Text { text, .. } if !text.is_empty() => {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+                PartState::Thought { text, .. } if !text.is_empty() => {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text,
+                        signature: None,
+                    });
+                }
+                PartState::Text { .. }
+                | PartState::Thought { .. }
+                | PartState::FunctionCall { .. } => {}
+            }
+        }
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
     // ------------------------------------------------------------------------
     // RFC-0001 B4: Validate all `functionCall` parts in the batch BEFORE
     // emitting ANY `ToolCallProposed` or `Completed` event!
@@ -811,17 +850,41 @@ fn is_malformed_finish_reason(reason: &str) -> bool {
     )
 }
 
+/// Non-normal Gemini termination reasons (other than safety/refusal/malformed isolation)
+/// that must never propose or execute tool calls or produce replay attachments.
+fn aborted_finish_reason(finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
+    match finish_reason? {
+        "STOP" | "MAX_TOKENS" | "CONTINUATION" => None,
+        reason if is_safety_or_refusal_finish_reason(reason) => None,
+        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
+        // means that the reply was broken off.
+        _ => Some(ProviderFinishReason::Error),
+    }
+}
+
 fn determine_finish_reason(
     has_host_tool_calls: bool,
     finish_reason: Option<&str>,
 ) -> ProviderFinishReason {
+    if let Some(reason) = finish_reason {
+        if is_malformed_finish_reason(reason) {
+            return ProviderFinishReason::Error;
+        }
+        if is_safety_or_refusal_finish_reason(reason) {
+            return ProviderFinishReason::ContentFilter;
+        }
+    }
+    if let Some(aborted) = aborted_finish_reason(finish_reason) {
+        return aborted;
+    }
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
     match finish_reason {
         Some("STOP") | None => ProviderFinishReason::Stop,
         Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        // Every other reason, such as `OTHER` or `LANGUAGE`, means that the reply was broken off.
+        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
+        // means that the reply was broken off.
         Some(_) => ProviderFinishReason::Error,
     }
 }
@@ -887,4 +950,44 @@ async fn send_event(
         .send(event)
         .await
         .map_err(|_| GoogleError::StreamReceiverClosed)
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::ProviderFinishReason::{
+        self, ContentFilter, Error, Length, Stop, ToolCalls,
+    };
+
+    use super::determine_finish_reason;
+
+    #[test]
+    fn determine_finish_reason_gates_tool_calls_on_finish_reason() {
+        let cases: &[(Option<&str>, ProviderFinishReason, ProviderFinishReason)] = &[
+            (None, ToolCalls, Stop),
+            (Some("STOP"), ToolCalls, Stop),
+            (Some("MAX_TOKENS"), ToolCalls, Length),
+            (Some("CONTINUATION"), ToolCalls, Length),
+            (Some("OTHER"), Error, Error),
+            (Some("LANGUAGE"), Error, Error),
+            (Some("TOO_MANY_TOOL_CALLS"), Error, Error),
+            (Some("UNKNOWN_REASON"), Error, Error),
+            (Some(""), Error, Error),
+            (Some("SAFETY"), ContentFilter, ContentFilter),
+            (Some("RECITATION"), ContentFilter, ContentFilter),
+            (Some("MALFORMED_FUNCTION_CALL"), Error, Error),
+            (Some("UNEXPECTED_TOOL_CALL"), Error, Error),
+        ];
+        for &(reason, expected_with_tools, expected_without_tools) in cases {
+            assert_eq!(
+                determine_finish_reason(true, reason),
+                expected_with_tools,
+                "has_host_tool_calls=true finish_reason={reason:?}"
+            );
+            assert_eq!(
+                determine_finish_reason(false, reason),
+                expected_without_tools,
+                "has_host_tool_calls=false finish_reason={reason:?}"
+            );
+        }
+    }
 }
