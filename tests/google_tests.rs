@@ -2231,6 +2231,18 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
             "https://user:hunter2secret@generativelanguage.googleapis.com/v1beta",
             Some("hunter2secret"),
         ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?x-goog-api-key=AIzaHeaderNameSecret",
+            Some("AIzaHeaderNameSecret"),
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?Subscription-Key=GatewaySecret",
+            Some("GatewaySecret"),
+        ),
+        (
+            "https://gateway.example/key=PathSecret/v1beta",
+            Some("PathSecret"),
+        ),
         ("https://@generativelanguage.googleapis.com/v1beta", None),
         (
             "https://generativelanguage.googleapis.com/v1beta/../v1",
