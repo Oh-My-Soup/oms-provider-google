@@ -706,7 +706,7 @@ fn per_turn_effort_override_takes_precedence_over_static_config_and_clamps_custo
         .with_thinking(GoogleThinkingConfig::with_level(GoogleThinkingLevel::High));
     let plan = user_plan("gemini-2.5-pro", "override me");
 
-    // Static config.thinking keeps Wave 1 behavior when no per-request EffortPolicy is supplied.
+    // Static config.thinking keeps pinned static behavior when no per-request EffortPolicy is supplied.
     let static_encoded =
         encode_generate_content_request_with_options(&cfg, &plan, &EncodeOptions::new()).unwrap();
     assert_eq!(
@@ -812,7 +812,7 @@ fn config_and_request_service_tier_resolve_priority_flex_and_omit_default() {
     .unwrap();
     assert_eq!(encoded_fast.body["serviceTier"], json!("priority"));
 
-    // Config JSON serialization round-trips Wave 2 fields and omits default ones cleanly.
+    // Config JSON serialization round-trips thinking, service tier, and cache fields and omits default ones cleanly.
     let serialized = serde_json::to_string(&cfg_slow).unwrap();
     let roundtripped: GoogleGeminiConfig = serde_json::from_str(&serialized).unwrap();
     assert_eq!(roundtripped, cfg_slow);
@@ -3250,7 +3250,7 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
         let leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
         let leaks_writer = Arc::clone(&leaks);
         let (tx, _rx) = mpsc::channel(16);
-        parse_generate_content_stream_with_guards(
+        let unclosed_fence_result = parse_generate_content_stream_with_guards(
             sse_unclosed_fence.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -3268,6 +3268,15 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
             "unclosed fence in part 0 must not suppress Harmony leak in part 1 (healer={:?})",
             guards.stream_heal.is_some()
         );
+        if guards.stream_heal.is_some() {
+            assert_eq!(
+                unclosed_fence_result.assistant_content,
+                vec![ContentBlock::Text {
+                    text: "```rust\nlet sample = 1;".to_owned(),
+                }],
+                "unclosed fence in part 0 must not leave StreamMarkupHealer stuck in code mode"
+            );
+        }
 
         // Trailing partial prefix "<|st" in part 0 must not join with "art|>" in separate part 1.
         let sse_split_parts_tail = format!(
@@ -3530,4 +3539,665 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
             "cross-origin thought boundary must reset thinking_harmony_scanner"
         );
     }
+}
+
+#[tokio::test]
+async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_state_across_part_boundaries()
+ {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"healer-reset-part-boundaries"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. Unclosed Markdown code fence in part 0 must NOT bypass healing of <think>, Harmony
+    //    control tokens, or DSML envelopes in part 1 (directly adjacent, across functionCall,
+    //    across native thought: true, across conflicting thoughtSignature, or across an unsigned
+    //    part following a signed text part).
+    let leaked_payloads: &[(&str, &str, Option<&str>, &str)] = &[
+        (
+            "think_tag",
+            "<think>hidden plan</think>Clean answer",
+            Some("hidden plan"),
+            "Clean answer",
+        ),
+        (
+            "harmony_header",
+            "<|start|>assistant<|channel|>final<|message|>Clean answer",
+            None,
+            "Clean answer",
+        ),
+        (
+            "dsml_envelope",
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"read_file\"/></｜DSML｜function_calls>Clean answer",
+            None,
+            "Clean answer",
+        ),
+    ];
+
+    for &(label, leaked_part, expected_reasoning, expected_text) in leaked_payloads {
+        // Adjacent distinct parts in one chunk
+        let sse_adjacent = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": "gem_unclosed_fence_adj",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "```rust\nlet sample = 1;" },
+                            { "text": leaked_part }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let res = parse_generate_content_stream(
+            sse_adjacent.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let mut expected_blocks = vec![ContentBlock::Text {
+            text: "```rust\nlet sample = 1;".to_owned(),
+        }];
+        if let Some(thought) = expected_reasoning {
+            expected_blocks.push(ContentBlock::Reasoning {
+                text: thought.to_owned(),
+                signature: None,
+            });
+        }
+        expected_blocks.push(ContentBlock::Text {
+            text: expected_text.to_owned(),
+        });
+        assert_eq!(res.assistant_content, expected_blocks, "adjacent {label}");
+
+        let mut streamed_text = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ProviderEvent::TextDelta { delta } = event {
+                streamed_text.push_str(&delta);
+            }
+        }
+        assert!(
+            !streamed_text.contains("<think>")
+                && !streamed_text.contains("<|start|>")
+                && !streamed_text.contains("DSML"),
+            "leaked markup reached TextDelta for adjacent {label}: {streamed_text:?}"
+        );
+    }
+
+    // Across functionCall, native thought: true, conflicting thoughtSignature, and unsigned chunk
+    // after signed unclosed fence.
+    let sse_across_call = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unclosed_fence_call",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "```rust\nlet sample = 1;" },
+                        { "functionCall": { "id": "fc_1", "name": "read_file", "args": { "path": "a.rs" } } },
+                        { "text": "<|start|>assistant<|channel|>final<|message|>After call" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_call = parse_generate_content_stream(
+        sse_across_call.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_call.assistant_content.len(), 3);
+    assert_eq!(
+        res_call.assistant_content[2],
+        ContentBlock::Text {
+            text: "After call".to_owned(),
+        }
+    );
+
+    let sse_across_thought = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unclosed_fence_thought",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "```rust\nlet sample = 1;" },
+                        { "thought": true, "text": "Native check." },
+                        { "text": "<think>leaked</think>After thought" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_thought = parse_generate_content_stream(
+        sse_across_thought.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_thought.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "```rust\nlet sample = 1;".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "Native check.".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                text: "leaked".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "After thought".to_owned(),
+            },
+        ]
+    );
+
+    for (case_name, sse_sig_boundary) in [
+        (
+            "conflicting_signature",
+            concat!(
+                "data: {\"responseId\":\"gem_fence_sig_conflict\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```rust\\nlet sample = 1;\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+                "data: {\"responseId\":\"gem_fence_sig_conflict\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|start|>assistant<|channel|>final<|message|>After conflict\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+            ),
+        ),
+        (
+            "unsigned_after_signed",
+            concat!(
+                "data: {\"responseId\":\"gem_fence_sig_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```rust\\nlet sample = 1;\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+                "data: {\"responseId\":\"gem_fence_sig_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|start|>assistant<|channel|>final<|message|>After conflict\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+            ),
+        ),
+    ] {
+        let (tx, _rx) = mpsc::channel(32);
+        let res_sig = parse_generate_content_stream(
+            sse_sig_boundary.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res_sig.assistant_content,
+            vec![
+                ContentBlock::Text {
+                    text: "```rust\nlet sample = 1;".to_owned(),
+                },
+                ContentBlock::Text {
+                    text: "After conflict".to_owned(),
+                },
+            ],
+            "{case_name}"
+        );
+    }
+
+    // 2. Unclosed inline backtick span in part 0 must reset before part 1 so leaked tags/tokens
+    //    heal cleanly.
+    let sse_unclosed_inline = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_unclosed_inline_reset",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "See `unclosed_identifier" },
+                        { "text": "<think>secret inline</think><|start|>assistantClean prose" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_inline = parse_generate_content_stream(
+        sse_unclosed_inline.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_inline.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "See `unclosed_identifier".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret inline".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Clean prose".to_owned(),
+            },
+        ]
+    );
+
+    // 3. Part 0 ending without '\n' must reset line_indent to Some(0) so column-0 ```thinking in
+    //    part 1 heals properly.
+    let sse_no_newline = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_no_newline_reset",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Part zero without trailing newline" },
+                        { "text": "```thinking\ncolumn zero reasoning\n```\nFinal answer" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_no_nl = parse_generate_content_stream(
+        sse_no_newline.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_no_nl.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Part zero without trailing newline".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "column zero reasoning\n".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "\nFinal answer".to_owned(),
+            },
+        ]
+    );
+
+    // 4. Part 0 ending with a trailing odd backslash must reset escaped = false so leading
+    //    backticks in part 1 neither break ```thinking healing nor corrupt inline code spans.
+    let sse_trailing_backslash_fenced = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_backslash_fenced",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Path ends with \\" },
+                        { "text": "```thinking\nbackslash thought\n```\nAnswer" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_bs_fenced = parse_generate_content_stream(
+        sse_trailing_backslash_fenced.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_bs_fenced.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Path ends with \\".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "backslash thought\n".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "\nAnswer".to_owned(),
+            },
+        ]
+    );
+
+    let sse_trailing_backslash_inline = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_backslash_inline",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "Path ends with \\" },
+                        { "text": "`<think>literal code</think>`" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let res_bs_inline = parse_generate_content_stream(
+        sse_trailing_backslash_inline.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_bs_inline.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Path ends with \\".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "`<think>literal code</think>`".to_owned(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deferred_thought_signature_waits_through_open_thinking_and_non_prose_healer_states() {
+    struct SplitSignatureCase<'a> {
+        label: &'a str,
+        chunks: &'a [&'a str],
+        expected_content: Vec<ContentBlock>,
+        expected_replayed: Vec<Value>,
+    }
+
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"deferred-sig-non-prose"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // Helper comparing split chunks (where chunk 1 carries SIG_1 while entering a non-prose
+    // healer state with an empty lookahead buffer) directly against an unsplit single chunk.
+    let split_vs_unsplit_cases = [
+        SplitSignatureCase {
+            label: "in_thinking_tag_two_chunks",
+            chunks: &["<think>secret", " more</think>Answer"],
+            expected_content: vec![
+                ContentBlock::Reasoning {
+                    text: "secret more".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Answer".to_owned(),
+                },
+            ],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "in_thinking_tag_three_chunks",
+            chunks: &["<think>step 1", " step 2", "</think>Answer"],
+            expected_content: vec![
+                ContentBlock::Reasoning {
+                    text: "step 1 step 2".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Answer".to_owned(),
+                },
+            ],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "in_fenced_thinking",
+            chunks: &["```thinking\nsecret\n", "more\n```\nAnswer"],
+            expected_content: vec![
+                ContentBlock::Reasoning {
+                    text: "secret\nmore\n".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "\nAnswer".to_owned(),
+                },
+            ],
+            expected_replayed: vec![json!({ "text": "\nAnswer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "harmony_after_start",
+            chunks: &["<|start|>", "assistant<|channel|>final<|message|>Answer"],
+            expected_content: vec![ContentBlock::Text {
+                text: "Answer".to_owned(),
+            }],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "harmony_after_assistant",
+            chunks: &["<|start|>assistant", "<|channel|>final<|message|>Answer"],
+            expected_content: vec![ContentBlock::Text {
+                text: "Answer".to_owned(),
+            }],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "harmony_channel_header_empty_buf",
+            chunks: &["<|channel|>", "final<|message|>Answer"],
+            expected_content: vec![ContentBlock::Text {
+                text: "Answer".to_owned(),
+            }],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "harmony_tool_body",
+            chunks: &[
+                "<|channel|>commentary to=functions.read<|message|>{\"p\":1}",
+                "<|end|>Answer",
+            ],
+            expected_content: vec![ContentBlock::Text {
+                text: "Answer".to_owned(),
+            }],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "dsml_envelope",
+            chunks: &[
+                "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\"/>",
+                "</｜DSML｜function_calls>Answer",
+            ],
+            expected_content: vec![ContentBlock::Text {
+                text: "Answer".to_owned(),
+            }],
+            expected_replayed: vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })],
+        },
+        SplitSignatureCase {
+            label: "unterminated_thinking_eof_preserves_signature",
+            chunks: &["<think>secret", " still open"],
+            expected_content: vec![ContentBlock::Reasoning {
+                text: "secret still open".to_owned(),
+                signature: None,
+            }],
+            expected_replayed: vec![json!({ "text": "", "thoughtSignature": "SIG_1" })],
+        },
+    ];
+
+    for case in &split_vs_unsplit_cases {
+        let label = case.label;
+        let mut split_sse = String::new();
+        for (idx, chunk_text) in case.chunks.iter().enumerate() {
+            let is_last = idx + 1 == case.chunks.len();
+            let part = if idx == 0 {
+                json!({ "text": chunk_text, "thoughtSignature": "SIG_1" })
+            } else {
+                json!({ "text": chunk_text })
+            };
+            let candidate = if is_last {
+                json!({ "content": { "role": "model", "parts": [part] }, "finishReason": "STOP" })
+            } else {
+                json!({ "content": { "role": "model", "parts": [part] } })
+            };
+            writeln!(
+                split_sse,
+                "data: {}\n",
+                json!({ "responseId": format!("gem_split_{label}"), "candidates": [candidate] })
+            )
+            .unwrap();
+        }
+
+        let unsplit_text = case.chunks.concat();
+        let unsplit_sse = format!(
+            "data: {}\n\n",
+            json!({
+                "responseId": format!("gem_unsplit_{label}"),
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": unsplit_text, "thoughtSignature": "SIG_1" }] },
+                    "finishReason": "STOP"
+                }]
+            })
+        );
+
+        let split_store = InMemoryReplayPayloadStore::new();
+        let (tx_split, _rx_split) = mpsc::channel(32);
+        let split_res = parse_generate_content_stream(
+            split_sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            Some(&split_store),
+            &tx_split,
+        )
+        .await
+        .unwrap();
+
+        let unsplit_store = InMemoryReplayPayloadStore::new();
+        let (tx_unsplit, _rx_unsplit) = mpsc::channel(32);
+        let unsplit_res = parse_generate_content_stream(
+            unsplit_sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            Some(&unsplit_store),
+            &tx_unsplit,
+        )
+        .await
+        .unwrap();
+
+        let split_replayed = replay_encoded_model_parts(&config, &split_res, &split_store);
+        let unsplit_replayed = replay_encoded_model_parts(&config, &unsplit_res, &unsplit_store);
+
+        assert_eq!(
+            split_res.assistant_content, case.expected_content,
+            "split assistant_content mismatch for {label}"
+        );
+        assert_eq!(
+            split_res.assistant_content, unsplit_res.assistant_content,
+            "split vs unsplit assistant_content diverged for {label}"
+        );
+        assert_eq!(
+            split_replayed, case.expected_replayed,
+            "split replayed parts mismatch for {label}"
+        );
+        assert_eq!(
+            split_replayed, unsplit_replayed,
+            "split vs unsplit replayed parts diverged for {label}"
+        );
+    }
+
+    // Empty carrier arriving while healer is inside InThinkingTag must also defer SIG_1 until
+    // visible text follows.
+    let sse_empty_carrier_in_think = concat!(
+        "data: {\"responseId\":\"gem_empty_in_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>secret\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_empty_in_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_empty_in_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" more</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let empty_carrier_store = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_empty_in_think = parse_generate_content_stream(
+        sse_empty_carrier_in_think.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&empty_carrier_store),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_empty_in_think.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "secret more".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Answer".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_empty_in_think, &empty_carrier_store),
+        vec![json!({ "text": "Answer", "thoughtSignature": "SIG_1" })]
+    );
+
+    // Conflicting SIG_2 arriving while SIG_1 is deferred in InThinkingTag flushes SIG_1 cleanly
+    // onto an empty text carrier and emits SIG_2 on the new visible part.
+    let sse_conflict_while_deferred = concat!(
+        "data: {\"responseId\":\"gem_conflict_deferred\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_conflict_deferred\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Other\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let conflict_store = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_conflict = parse_generate_content_stream(
+        sse_conflict_while_deferred.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&conflict_store),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_conflict.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Other".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_conflict, &conflict_store),
+        vec![
+            json!({ "text": "", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "Other", "thoughtSignature": "SIG_2" }),
+        ]
+    );
 }
