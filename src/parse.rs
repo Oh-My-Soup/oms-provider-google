@@ -310,14 +310,14 @@ async fn ingest_part(
 
         // Coalesce consecutive streaming thought deltas into the open Thought part while
         // retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
-        // within the same chunk or moving signatures across distinct blocks).
+        // within the same chunk or appending unsigned chunks into an already-signed block).
         let can_coalesce = allow_coalesce
             && matches!(
                 acc.parts.last(),
                 Some(PartState::Thought {
                     thought_signature: existing_sig,
                     ..
-                }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+                }) if existing_sig.is_none() || existing_sig == &thought_sig
             );
 
         if can_coalesce {
@@ -358,7 +358,7 @@ async fn ingest_part(
                 Some(PartState::Text {
                     thought_signature: existing_sig,
                     ..
-                }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+                }) if existing_sig.is_none() || existing_sig == &thought_sig
             );
         if can_coalesce {
             if let Some(PartState::Text {
