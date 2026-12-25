@@ -294,15 +294,17 @@ impl GoogleGeminiProvider {
             let body = ResponseBody::new(response);
             let error_body = body.read_error_body().await;
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_body);
-            let error = GoogleError::HttpStatus {
-                status,
-                provider_code,
-                body_excerpt,
-            };
             return match classification {
                 RetryableHttpOutcome::Retryable { retry_after, .. } => {
                     let effective_retry_after =
                         retry_after.or_else(|| parse_google_retry_delay(&error_body));
+                    let error = GoogleError::HttpStatus {
+                        status,
+                        provider_code,
+                        body_excerpt,
+                        retryable: true,
+                        retry_after: effective_retry_after,
+                    };
                     PreDeltaAttemptOutcome::RetryableError {
                         error,
                         emitted_any_delta: false,
@@ -310,6 +312,13 @@ impl GoogleGeminiProvider {
                     }
                 }
                 RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                    let error = GoogleError::HttpStatus {
+                        status,
+                        provider_code,
+                        body_excerpt,
+                        retryable: false,
+                        retry_after: None,
+                    };
                     PreDeltaAttemptOutcome::FatalError(error)
                 }
             };
@@ -421,12 +430,17 @@ fn classify_parse_error(
     emitted_any_delta: bool,
 ) -> PreDeltaAttemptOutcome<PendingTurnCommit, GoogleError> {
     if !emitted_any_delta {
-        if let GoogleError::ProviderResponseFailed { ref code, .. } = error {
+        if let GoogleError::ProviderResponseFailed {
+            ref code,
+            retry_after,
+            ..
+        } = error
+        {
             if is_retryable_google_error_code(code.as_deref()) {
                 return PreDeltaAttemptOutcome::RetryableError {
                     error,
                     emitted_any_delta: false,
-                    retry_after: None,
+                    retry_after,
                 };
             }
         }
@@ -434,7 +448,7 @@ fn classify_parse_error(
     PreDeltaAttemptOutcome::FatalError(error)
 }
 
-fn is_retryable_google_error_code(code: Option<&str>) -> bool {
+pub(crate) fn is_retryable_google_error_code(code: Option<&str>) -> bool {
     let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
         return false;
     };
@@ -449,6 +463,10 @@ fn is_retryable_google_error_code(code: Option<&str>) -> bool {
 
 fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
     let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
+    parse_google_retry_delay_value(&parsed)
+}
+
+pub(crate) fn parse_google_retry_delay_value(parsed: &serde_json::Value) -> Option<Duration> {
     let details = parsed.pointer("/error/details")?.as_array()?;
     for detail in details {
         let is_retry_info = detail
@@ -468,39 +486,15 @@ fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
 }
 
 fn parse_protobuf_duration_seconds(raw: &str) -> Option<Duration> {
-    let trimmed = raw.trim();
-    let numeric = trimmed.strip_suffix('s')?;
-    if numeric.is_empty() || numeric.starts_with('-') || numeric.starts_with('+') {
+    let numeric = raw.trim().strip_suffix('s')?;
+    if numeric.is_empty()
+        || !numeric
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
         return None;
     }
-    let (secs_str, frac_str) = match numeric.split_once('.') {
-        Some((secs, frac)) => (secs, Some(frac)),
-        None => (numeric, None),
-    };
-    if secs_str.is_empty() && frac_str.is_none_or(str::is_empty) {
-        return None;
-    }
-    let secs = if secs_str.is_empty() {
-        0u64
-    } else {
-        if !secs_str.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        secs_str.parse::<u64>().ok()?
-    };
-    let nanos = if let Some(frac) = frac_str {
-        if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let mut padded = [b'0'; 9];
-        for (dst, src) in padded.iter_mut().zip(frac.bytes()) {
-            *dst = src;
-        }
-        std::str::from_utf8(&padded).ok()?.parse::<u32>().ok()?
-    } else {
-        0u32
-    };
-    Some(Duration::new(secs, nanos))
+    Duration::try_from_secs_f64(numeric.parse().ok()?).ok()
 }
 
 #[async_trait]

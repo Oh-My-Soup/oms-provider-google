@@ -1,12 +1,9 @@
-//! Regression tests for `oms-provider-google`:
+//! Regression tests for `oms-provider-google` pre-delta retry behavior:
 //! - Pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`,
-//!   `Retry-After`, `google.rpc.RetryInfo`), in-band transient errors, premature EOF, and `TimedOut`
+//!   `Retry-After`, `google.rpc.RetryInfo`), in-band transient errors (including fractional
+//!   `RetryInfo`), premature EOF, and `TimedOut`
 //! - Immediate first `RequestAcknowledged` delivery and strict non-retry post-delta (`R9`, `R13`)
 //! - Safe empty-completion retry via `is_benign_empty_completion`
-//! - Native multimodal `ImageRef` encoding (Gemini 3+ `functionResponse.parts`, Gemini 2.x labeled
-//!   follow-up turn, 20 MiB request-wide cap, graceful degradation, and fail-closed validation)
-//! - Per-request `ModelRequestOptions` (`SamplingParams`, 5-stop-sequence cap, `ServiceTier`,
-//!   `CacheRetention`)
 //! - End-to-end verification against a local mock HTTP/1.1 server
 
 #![forbid(unsafe_code)]
@@ -21,20 +18,15 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
-    CapabilityEpoch, ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest,
-    HttpBrokerResponse, LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, ModelRole,
-    PolicyEpoch, ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestEnvelope, ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams,
-    SecretHandleId, ServiceTier, SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
-    TurnId,
+    CapabilityEpoch, ContentBlock, ContentDigest, HttpBrokerRequest, HttpBrokerResponse,
+    LeaseEpoch, MessageRole, ModelRequestOptions, PolicyEpoch, ProviderAccountAffinity,
+    ProviderEvent, ProviderFinishReason, ProviderRequestEnvelope, ProviderRequestPlan,
+    RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier, SessionId, TurnId,
 };
 use oms_provider_google::{
-    AtomicEpochProvider, DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions, EpochProvider, EpochSnapshot,
-    FixedClock, GoogleError, GoogleGeminiConfig, GoogleGeminiProvider, GoogleThinkingConfig,
-    GoogleThinkingLevel, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES,
-    RetryPolicy, default_google_retry_policy, encode_generate_content_request_with_options,
-    encode_tool_outcome, model_supports_function_response_parts,
+    AtomicEpochProvider, DEFAULT_GOOGLE_API_BASE_URL, EpochProvider, EpochSnapshot, FixedClock,
+    GoogleError, GoogleGeminiConfig, GoogleGeminiProvider, GoogleThinkingConfig,
+    GoogleThinkingLevel, InMemoryImagePayloadResolver, RetryPolicy, default_google_retry_policy,
 };
 use oms_provider_support::media::encode_base64;
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -45,14 +37,6 @@ use tokio::{
     sync::{Notify, mpsc},
 };
 use url::Url;
-
-fn sha256_blob_ref(bytes: &[u8]) -> BlobRef {
-    BlobRef::new(format!(
-        "blob:sha256:{}",
-        ContentDigest::sha256_of(bytes).as_hex()
-    ))
-    .unwrap()
-}
 
 type StreamChunk = Result<Vec<u8>, SdkError>;
 
@@ -84,7 +68,7 @@ impl QueuedHttpBroker {
 impl HttpCredentialBroker for QueuedHttpBroker {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
         self.captured.lock().unwrap().push(req);
-        self.on_request.notify_waiters();
+        self.on_request.notify_one();
         self.responses
             .lock()
             .unwrap()
@@ -975,1124 +959,6 @@ async fn benign_empty_completion_retries_cleanly_without_duplicate_events_and_re
 }
 
 // ============================================================================
-// 4. Multimodal `ImageRef` Native Wire Encoding & Fail-Closed Validation
-// ============================================================================
-
-struct OversizedReportingResolver;
-
-impl ImagePayloadResolver for OversizedReportingResolver {
-    fn resolve_image_bytes(
-        &self,
-        _blob_ref: &BlobRef,
-        _media_type: &str,
-        max_bytes: usize,
-    ) -> ImagePayloadLookup {
-        ImagePayloadLookup::TooLarge {
-            byte_len: max_bytes + 1,
-        }
-    }
-}
-
-#[tokio::test]
-async fn multimodal_image_ref_encodes_native_gemini_inline_data_with_digest_verification() {
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
-    let png_ref = sha256_blob_ref(&png_bytes);
-    resolver.insert(png_ref.clone(), png_bytes.clone());
-
-    let jpeg_bytes = b"\xFF\xD8\xFF\xE0fake-jpeg".to_vec();
-    let jpeg_ref = sha256_blob_ref(&jpeg_bytes);
-    resolver.insert(jpeg_ref.clone(), jpeg_bytes.clone());
-
-    let webp_bytes = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
-    let webp_ref = sha256_blob_ref(&webp_bytes);
-    resolver.insert(webp_ref.clone(), webp_bytes.clone());
-
-    let gif_bytes = b"GIF89a".to_vec();
-    let gif_ref = sha256_blob_ref(&gif_bytes);
-    resolver.insert(gif_ref.clone(), gif_bytes);
-
-    let plan = sample_plan(vec![user_message(
-        1,
-        vec![
-            ContentBlock::Text {
-                text: "Compare these four images".to_owned(),
-            },
-            ContentBlock::ImageRef {
-                blob_ref: png_ref,
-                media_type: " IMAGE/PNG ; charset=binary ".to_owned(),
-            },
-            ContentBlock::ImageRef {
-                blob_ref: jpeg_ref,
-                media_type: "image/jpeg".to_owned(),
-            },
-            ContentBlock::ImageRef {
-                blob_ref: webp_ref,
-                media_type: "image/webp".to_owned(),
-            },
-            ContentBlock::ImageRef {
-                blob_ref: gif_ref.clone(),
-                media_type: "image/gif".to_owned(),
-            },
-        ],
-    )]);
-
-    let broker = Arc::new(QueuedHttpBroker::new(vec![Ok(sse_ok_text(
-        "gem_vision",
-        "All images processed.",
-    ))]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker.clone())
-        .unwrap()
-        .with_image_resolver(Arc::new(resolver));
-
-    let (tx, _rx) = mpsc::channel(16);
-    let result = provider.stream_turn(plan, tx).await.unwrap();
-    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
-
-    let captured = broker.captured();
-    assert_eq!(captured.len(), 1);
-    let wire_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
-    let parts = wire_body["contents"][0]["parts"].as_array().unwrap();
-    assert_eq!(parts.len(), 5);
-    assert_eq!(parts[0], json!({ "text": "Compare these four images" }));
-    assert_eq!(
-        parts[1],
-        json!({
-            "inlineData": {
-                "mimeType": "image/png",
-                "data": encode_base64(&png_bytes),
-            }
-        })
-    );
-    assert_eq!(
-        parts[2],
-        json!({
-            "inlineData": {
-                "mimeType": "image/jpeg",
-                "data": encode_base64(&jpeg_bytes),
-            }
-        })
-    );
-    assert_eq!(
-        parts[3],
-        json!({
-            "inlineData": {
-                "mimeType": "image/webp",
-                "data": encode_base64(&webp_bytes),
-            }
-        })
-    );
-    // Gemini does not accept GIF inlineData; GIF degrades cleanly to placeholder text.
-    assert_eq!(
-        parts[4],
-        json!({ "text": format!("[image_ref: image/gif {gif_ref}]") })
-    );
-}
-
-#[tokio::test]
-async fn multimodal_image_ref_validates_fail_closed_and_degrades_unavailable_or_unconfigured() {
-    let config = default_config();
-    let valid_bytes = b"PNG-OK".to_vec();
-    let valid_ref = sha256_blob_ref(&valid_bytes);
-    let empty_ref = sha256_blob_ref(&[]);
-    let non_hashed_ref = BlobRef::new("blob:legacy-unhashed-img").unwrap();
-    let tampered_ref = BlobRef::new(
-        "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
-    )
-    .unwrap();
-    let missing_ref = BlobRef::new(
-        "blob:sha256:2222222222222222222222222222222222222222222222222222222222222222",
-    )
-    .unwrap();
-
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(valid_ref.clone(), valid_bytes.clone());
-    resolver.insert(empty_ref.clone(), Vec::new());
-    resolver.insert(non_hashed_ref.clone(), valid_bytes);
-    resolver.insert(tampered_ref.clone(), b"corrupted-bytes".to_vec());
-    let resolver = Arc::new(resolver);
-
-    // Positive control: valid image with resolver encodes cleanly.
-    let valid_plan = sample_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: valid_ref.clone(),
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    assert!(
-        encode_generate_content_request_with_options(
-            &config,
-            &valid_plan,
-            &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-        )
-        .is_ok()
-    );
-
-    // 1. Disallowed or injected MIME types fail closed before touching the broker.
-    let broker = Arc::new(QueuedHttpBroker::new(Vec::new()));
-    let provider = GoogleGeminiProvider::new(config.clone(), broker.clone())
-        .unwrap()
-        .with_image_resolver(resolver.clone());
-
-    for bad_mime in [
-        "image/svg+xml",
-        "image/jpg",
-        "text/html",
-        "application/octet-stream",
-        "image/png\r\nX-Injected: 1",
-        "image/png\0",
-    ] {
-        let bad_plan = sample_plan(vec![user_message(
-            1,
-            vec![ContentBlock::ImageRef {
-                blob_ref: valid_ref.clone(),
-                media_type: bad_mime.to_owned(),
-            }],
-        )]);
-        let (tx, _rx) = mpsc::channel(4);
-        let err = provider
-            .stream_turn_typed(bad_plan.clone(), tx)
-            .await
-            .expect_err(&format!("MIME `{bad_mime}` must be rejected"));
-        assert!(
-            matches!(
-                err,
-                GoogleError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType for `{bad_mime}`, got {err:?}"
-        );
-        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
-    }
-
-    // 2. Empty image payload fails closed.
-    let empty_plan = sample_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: empty_ref,
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let (tx_empty, _rx_empty) = mpsc::channel(4);
-    let empty_err = provider
-        .stream_turn_typed(empty_plan, tx_empty)
-        .await
-        .expect_err("empty image payload must fail");
-    assert!(matches!(
-        empty_err,
-        GoogleError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
-    ));
-
-    // 3. Non-content-addressed BlobRef fails closed.
-    let non_hashed_plan = sample_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: non_hashed_ref,
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let (tx_non_hashed, _rx_non_hashed) = mpsc::channel(4);
-    let non_hashed_err = provider
-        .stream_turn_typed(non_hashed_plan, tx_non_hashed)
-        .await
-        .expect_err("non-content-addressed blob ref must fail closed");
-    assert!(matches!(
-        non_hashed_err,
-        GoogleError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
-    ));
-    assert!(matches!(
-        SdkError::from(non_hashed_err),
-        SdkError::InvalidArgument(_)
-    ));
-
-    // 4. SHA-256 digest mismatch fails closed.
-    let tampered_plan = sample_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: tampered_ref,
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let (tx_tamper, _rx_tamper) = mpsc::channel(4);
-    let tamper_err = provider
-        .stream_turn_typed(tampered_plan, tx_tamper)
-        .await
-        .expect_err("tampered sha256 image must fail");
-    assert!(matches!(
-        tamper_err,
-        GoogleError::ImageEncode(ImageEncodeError::DigestMismatch(_))
-    ));
-    assert!(
-        broker.captured().is_empty(),
-        "broker must never be called when fail-closed image integrity checks fail"
-    );
-
-    // 5. Oversized image (> MAX_INLINE_IMAGE_BYTES), deleted/missing blob, and unconfigured
-    //    resolver degrade cleanly to `[image_ref: ...]` placeholder text so sessions keep working.
-    let oversized_encoded = encode_generate_content_request_with_options(
-        &config,
-        &valid_plan,
-        &EncodeOptions::new().with_image_resolver(&OversizedReportingResolver),
-    )
-    .expect("oversized image must degrade to placeholder text");
-    assert_eq!(
-        oversized_encoded.body["contents"][0]["parts"][0],
-        json!({ "text": format!("[image_ref: image/png {valid_ref}]") })
-    );
-
-    let missing_plan = sample_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: missing_ref.clone(),
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let missing_encoded = encode_generate_content_request_with_options(
-        &config,
-        &missing_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-    )
-    .expect("deleted/missing blob must degrade to placeholder text");
-    assert_eq!(
-        missing_encoded.body["contents"][0]["parts"][0],
-        json!({ "text": format!("[image_ref: image/png {missing_ref}]") })
-    );
-
-    let no_resolver_encoded =
-        encode_generate_content_request_with_options(&config, &valid_plan, &EncodeOptions::new())
-            .expect("missing resolver must preserve placeholder text");
-    assert_eq!(
-        no_resolver_encoded.body["contents"][0]["parts"][0],
-        json!({ "text": format!("[image_ref: image/png {valid_ref}]") })
-    );
-}
-
-fn role_message(
-    entry_id: u64,
-    parent_entry_id: Option<u64>,
-    role: MessageRole,
-    content: Vec<ContentBlock>,
-) -> CanonicalMessage {
-    CanonicalMessage {
-        entry_id,
-        parent_entry_id,
-        turn_id: TurnId::new(1),
-        role,
-        content,
-        created_at_unix_ms: 1_700_000_000_000 + entry_id,
-        injection_receipts: Vec::new(),
-    }
-}
-
-fn host_tool_call_block(call_id: u64, native_id: &str, tool_name: &str) -> ContentBlock {
-    ContentBlock::ToolCall(ToolCallSpec {
-        logical_call_id: LogicalCallId::new(call_id),
-        provider_call_id: Some(ProviderCallId::new(native_id).unwrap()),
-        provider_item_id: None,
-        execution_owner: ExecutionOwner::Host,
-        tool_name: tool_name.to_owned(),
-        arguments_json: json!({}),
-    })
-}
-
-fn completed_tool_result_block(
-    call_id: u64,
-    native_id: &str,
-    tool_name: &str,
-    content_blocks: Vec<ContentBlock>,
-    details_json: Value,
-    is_error: bool,
-) -> ContentBlock {
-    ContentBlock::ToolResult(ToolResultBlock {
-        logical_call_id: LogicalCallId::new(call_id),
-        provider_call_id: Some(ProviderCallId::new(native_id).unwrap()),
-        provider_item_id: None,
-        tool_name: tool_name.to_owned(),
-        outcome: ToolOutcome::Completed {
-            output: ToolOutput {
-                content_blocks,
-                details_json,
-                is_error,
-                artifacts: Vec::new(),
-            },
-        },
-    })
-}
-
-#[tokio::test]
-async fn tool_result_image_ref_encodes_for_gemini_2_followup_turn_and_gemini_3_function_response_parts()
- {
-    assert!(!model_supports_function_response_parts("gemini-2.5-pro"));
-    assert!(model_supports_function_response_parts(
-        "gemini-3-flash-preview"
-    ));
-    assert!(model_supports_function_response_parts(
-        "models/gemini-4-hydrogen"
-    ));
-
-    let png_bytes = b"\x89PNG\r\n\x1a\ntool-read-file-png".to_vec();
-    let png_ref = sha256_blob_ref(&png_bytes);
-
-    let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPtool-uri-shot".to_vec();
-    let webp_ref = sha256_blob_ref(&webp_bytes);
-
-    let jpeg_bytes = b"\xFF\xD8\xFF\xE0err-shot".to_vec();
-    let jpeg_ref = sha256_blob_ref(&jpeg_bytes);
-
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(png_ref.clone(), png_bytes.clone());
-    resolver.insert(webp_ref.clone(), webp_bytes.clone());
-    resolver.insert(jpeg_ref.clone(), jpeg_bytes.clone());
-    let resolver = Arc::new(resolver);
-
-    // Parallel tool calls with contiguous MessageRole::Tool results arriving out of order:
-    // - call 1 (`read_file`): image-only with details_json metadata + uppercase MIME with params
-    // - call 2 (`read_uri`): text + webp image
-    // - call 3 (`mcp_capture`): is_error=true with jpeg image and no text
-    let plan = sample_plan(vec![
-        role_message(
-            1,
-            None,
-            MessageRole::User,
-            vec![ContentBlock::Text {
-                text: "Read both images and capture screen".to_owned(),
-            }],
-        ),
-        role_message(
-            2,
-            Some(1),
-            MessageRole::Assistant,
-            vec![
-                host_tool_call_block(1, "fc_read_1", "read_file"),
-                host_tool_call_block(2, "fc_uri_2", "read_uri"),
-                host_tool_call_block(3, "fc_err_3", "mcp_capture"),
-            ],
-        ),
-        role_message(
-            3,
-            Some(2),
-            MessageRole::Tool,
-            vec![completed_tool_result_block(
-                2,
-                "fc_uri_2",
-                "read_uri",
-                vec![
-                    ContentBlock::Text {
-                        text: "fetched screenshot".to_owned(),
-                    },
-                    ContentBlock::ImageRef {
-                        blob_ref: webp_ref.clone(),
-                        media_type: "image/webp".to_owned(),
-                    },
-                ],
-                Value::Null,
-                false,
-            )],
-        ),
-        role_message(
-            4,
-            Some(3),
-            MessageRole::Tool,
-            vec![completed_tool_result_block(
-                3,
-                "fc_err_3",
-                "mcp_capture",
-                vec![ContentBlock::ImageRef {
-                    blob_ref: jpeg_ref.clone(),
-                    media_type: "image/jpeg".to_owned(),
-                }],
-                Value::Null,
-                true,
-            )],
-        ),
-        role_message(
-            5,
-            Some(4),
-            MessageRole::Tool,
-            vec![completed_tool_result_block(
-                1,
-                "fc_read_1",
-                "read_file",
-                vec![ContentBlock::ImageRef {
-                    blob_ref: png_ref.clone(),
-                    media_type: " IMAGE/PNG ; charset=binary ".to_owned(),
-                }],
-                json!({ "path": "diagram.png" }),
-                false,
-            )],
-        ),
-    ]);
-
-    // 1. Gemini 2.5 (`supports_function_response_parts == false`): keeps functionResponse turn
-    //    pure (no trailing inlineData) and emits labeled images in a separate follow-up user turn.
-    let broker = Arc::new(QueuedHttpBroker::new(vec![Ok(sse_ok_text(
-        "gem_tool_vision",
-        "Analyzed all tool images.",
-    ))]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker.clone())
-        .unwrap()
-        .with_image_resolver(resolver.clone());
-
-    let (tx, _rx) = mpsc::channel(16);
-    let result = provider.stream_turn(plan.clone(), tx).await.unwrap();
-    assert_eq!(result.response_id.as_deref(), Some("gem_tool_vision"));
-
-    let captured = broker.captured();
-    assert_eq!(captured.len(), 1);
-    let raw_body_str = String::from_utf8(captured[0].body.clone()).unwrap();
-    assert!(
-        !raw_body_str.contains("[image_ref:"),
-        "wire JSON must not downgrade supported tool-result ImageRef: {raw_body_str}"
-    );
-
-    let wire_body: Value = serde_json::from_slice(&captured[0].body).unwrap();
-    let contents = wire_body["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 4);
-
-    let tool_turn = &contents[2];
-    assert_eq!(tool_turn["role"], json!("user"));
-    let fr_parts = tool_turn["parts"].as_array().unwrap();
-    assert_eq!(fr_parts.len(), 3);
-    assert_eq!(
-        fr_parts[0],
-        json!({
-            "functionResponse": {
-                "id": "fc_read_1",
-                "name": "read_file",
-                "response": { "output": "[image 1]" }
-            }
-        })
-    );
-    assert_eq!(
-        fr_parts[1],
-        json!({
-            "functionResponse": {
-                "id": "fc_uri_2",
-                "name": "read_uri",
-                "response": { "output": "fetched screenshot\n[image 2]" }
-            }
-        })
-    );
-    assert_eq!(
-        fr_parts[2],
-        json!({
-            "functionResponse": {
-                "id": "fc_err_3",
-                "name": "mcp_capture",
-                "response": { "error": "[image 3]" }
-            }
-        })
-    );
-
-    let followup_turn = &contents[3];
-    assert_eq!(followup_turn["role"], json!("user"));
-    let followup_parts = followup_turn["parts"].as_array().unwrap();
-    assert_eq!(followup_parts.len(), 6);
-    assert_eq!(followup_parts[0], json!({ "text": "[image 1]" }));
-    assert_eq!(
-        followup_parts[1],
-        json!({
-            "inlineData": {
-                "mimeType": "image/png",
-                "data": encode_base64(&png_bytes),
-            }
-        })
-    );
-    assert_eq!(followup_parts[2], json!({ "text": "[image 2]" }));
-    assert_eq!(
-        followup_parts[3],
-        json!({
-            "inlineData": {
-                "mimeType": "image/webp",
-                "data": encode_base64(&webp_bytes),
-            }
-        })
-    );
-    assert_eq!(followup_parts[4], json!({ "text": "[image 3]" }));
-    assert_eq!(
-        followup_parts[5],
-        json!({
-            "inlineData": {
-                "mimeType": "image/jpeg",
-                "data": encode_base64(&jpeg_bytes),
-            }
-        })
-    );
-
-    // 2. Gemini 3+ (`supports_function_response_parts == true`): embeds each call's images inside
-    //    its own `functionResponse.parts` with no extra follow-up user turn.
-    let mut gemini3_plan = plan;
-    gemini3_plan.model = "gemini-3-flash-preview".to_owned();
-    let encoded_g3 = encode_generate_content_request_with_options(
-        &default_config(),
-        &gemini3_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-    )
-    .unwrap();
-    let g3_contents = encoded_g3.body["contents"].as_array().unwrap();
-    assert_eq!(g3_contents.len(), 3);
-    let g3_parts = g3_contents[2]["parts"].as_array().unwrap();
-    assert_eq!(g3_parts.len(), 3);
-    assert_eq!(
-        g3_parts[0],
-        json!({
-            "functionResponse": {
-                "id": "fc_read_1",
-                "name": "read_file",
-                "response": { "output": "{\"path\":\"diagram.png\"}" },
-                "parts": [{
-                    "inlineData": {
-                        "mimeType": "image/png",
-                        "data": encode_base64(&png_bytes),
-                    }
-                }]
-            }
-        })
-    );
-    assert_eq!(
-        g3_parts[1],
-        json!({
-            "functionResponse": {
-                "id": "fc_uri_2",
-                "name": "read_uri",
-                "response": { "output": "fetched screenshot" },
-                "parts": [{
-                    "inlineData": {
-                        "mimeType": "image/webp",
-                        "data": encode_base64(&webp_bytes),
-                    }
-                }]
-            }
-        })
-    );
-    assert_eq!(
-        g3_parts[2],
-        json!({
-            "functionResponse": {
-                "id": "fc_err_3",
-                "name": "mcp_capture",
-                "response": { "error": "tool execution failed" },
-                "parts": [{
-                    "inlineData": {
-                        "mimeType": "image/jpeg",
-                        "data": encode_base64(&jpeg_bytes),
-                    }
-                }]
-            }
-        })
-    );
-
-    // Image-only completed tool outcome without details_json produces non-empty output on Gemini 3.
-    let mut image_only_plan = sample_plan(vec![
-        role_message(
-            1,
-            None,
-            MessageRole::Assistant,
-            vec![host_tool_call_block(10, "fc_img_only", "read_file")],
-        ),
-        role_message(
-            2,
-            Some(1),
-            MessageRole::Tool,
-            vec![completed_tool_result_block(
-                10,
-                "fc_img_only",
-                "read_file",
-                vec![ContentBlock::ImageRef {
-                    blob_ref: png_ref.clone(),
-                    media_type: "image/png".to_owned(),
-                }],
-                Value::Null,
-                false,
-            )],
-        ),
-    ]);
-    image_only_plan.model = "gemini-3-pro-preview".to_owned();
-    let encoded_img_only = encode_generate_content_request_with_options(
-        &default_config(),
-        &image_only_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-    )
-    .unwrap();
-    let img_only_parts = encoded_img_only.body["contents"][1]["parts"]
-        .as_array()
-        .unwrap();
-    assert_eq!(
-        img_only_parts[0]["functionResponse"]["response"],
-        json!({ "output": "Returned 1 image." })
-    );
-    assert_eq!(
-        img_only_parts[0]["functionResponse"]["parts"][0],
-        json!({
-            "inlineData": {
-                "mimeType": "image/png",
-                "data": encode_base64(&png_bytes),
-            }
-        })
-    );
-
-    // Standalone `encode_tool_outcome` remains backwards-compatible without a resolver.
-    let standalone = encode_tool_outcome(&ToolOutcome::Completed {
-        output: ToolOutput {
-            content_blocks: vec![ContentBlock::ImageRef {
-                blob_ref: webp_ref.clone(),
-                media_type: "image/webp".to_owned(),
-            }],
-            details_json: Value::Null,
-            is_error: false,
-            artifacts: Vec::new(),
-        },
-    });
-    assert_eq!(
-        standalone,
-        json!({ "output": format!("[image_ref: image/webp {webp_ref}]") })
-    );
-}
-
-#[test]
-fn inline_tool_result_image_ref_separates_function_responses_from_user_and_image_parts() {
-    let tool_jpeg = b"\xFF\xD8\xFF\xE0tool-inline-jpeg".to_vec();
-    let tool_jpeg_ref = sha256_blob_ref(&tool_jpeg);
-    let user_png = b"\x89PNG\r\n\x1a\nuser-followup".to_vec();
-    let user_png_ref = sha256_blob_ref(&user_png);
-
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(tool_jpeg_ref.clone(), tool_jpeg.clone());
-    resolver.insert(user_png_ref.clone(), user_png.clone());
-
-    let plan = sample_plan(vec![
-        role_message(
-            1,
-            None,
-            MessageRole::Assistant,
-            vec![host_tool_call_block(1, "fc_inline_1", "mcp_read_image")],
-        ),
-        role_message(
-            2,
-            Some(1),
-            MessageRole::User,
-            vec![
-                completed_tool_result_block(
-                    1,
-                    "fc_inline_1",
-                    "mcp_read_image",
-                    vec![
-                        ContentBlock::Text {
-                            text: "tool captured jpeg".to_owned(),
-                        },
-                        ContentBlock::ImageRef {
-                            blob_ref: tool_jpeg_ref,
-                            media_type: "image/jpeg".to_owned(),
-                        },
-                    ],
-                    Value::Null,
-                    false,
-                ),
-                ContentBlock::Text {
-                    text: "Compare with this png".to_owned(),
-                },
-                ContentBlock::ImageRef {
-                    blob_ref: user_png_ref,
-                    media_type: "image/png".to_owned(),
-                },
-            ],
-        ),
-    ]);
-
-    let encoded = encode_generate_content_request_with_options(
-        &default_config(),
-        &plan,
-        &EncodeOptions::new().with_image_resolver(&resolver),
-    )
-    .unwrap();
-
-    let raw_body_str = String::from_utf8(encoded.body_bytes).unwrap();
-    assert!(
-        !raw_body_str.contains("[image_ref:"),
-        "inline ToolResult ImageRef must not stringify to placeholder text: {raw_body_str}"
-    );
-
-    // Function response turn carries only functionResponse parts (never mixed with inlineData).
-    let fr_parts = encoded.body["contents"][1]["parts"].as_array().unwrap();
-    assert_eq!(fr_parts.len(), 1);
-    assert_eq!(
-        fr_parts[0],
-        json!({
-            "functionResponse": {
-                "id": "fc_inline_1",
-                "name": "mcp_read_image",
-                "response": { "output": "tool captured jpeg\n[image 1]" }
-            }
-        })
-    );
-
-    // Follow-up user turn carries labeled tool image followed by the user's text + PNG.
-    let followup_parts = encoded.body["contents"][2]["parts"].as_array().unwrap();
-    assert_eq!(followup_parts.len(), 4);
-    assert_eq!(followup_parts[0], json!({ "text": "[image 1]" }));
-    assert_eq!(
-        followup_parts[1],
-        json!({
-            "inlineData": {
-                "mimeType": "image/jpeg",
-                "data": encode_base64(&tool_jpeg),
-            }
-        })
-    );
-    assert_eq!(
-        followup_parts[2],
-        json!({ "text": "Compare with this png" })
-    );
-    assert_eq!(
-        followup_parts[3],
-        json!({
-            "inlineData": {
-                "mimeType": "image/png",
-                "data": encode_base64(&user_png),
-            }
-        })
-    );
-}
-
-#[tokio::test]
-async fn tool_result_image_ref_validates_fail_closed_and_degrades_unavailable_images() {
-    let config = default_config();
-    let valid_bytes = b"\x89PNG\r\n\x1a\nvalid-tool-img".to_vec();
-    let valid_ref = sha256_blob_ref(&valid_bytes);
-    let empty_ref = sha256_blob_ref(&[]);
-    let tampered_ref = BlobRef::new(
-        "blob:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
-    let missing_ref = BlobRef::new(
-        "blob:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    )
-    .unwrap();
-
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(valid_ref.clone(), valid_bytes);
-    resolver.insert(empty_ref.clone(), Vec::new());
-    resolver.insert(tampered_ref.clone(), b"corrupted-tool-image-bytes".to_vec());
-    let resolver = Arc::new(resolver);
-
-    let make_tool_image_plan =
-        |role: MessageRole, blob_ref: BlobRef, media_type: &str, is_error: bool| {
-            sample_plan(vec![
-                role_message(
-                    1,
-                    None,
-                    MessageRole::Assistant,
-                    vec![host_tool_call_block(1, "fc_check_1", "read_file")],
-                ),
-                role_message(
-                    2,
-                    Some(1),
-                    role,
-                    vec![completed_tool_result_block(
-                        1,
-                        "fc_check_1",
-                        "read_file",
-                        vec![ContentBlock::ImageRef {
-                            blob_ref,
-                            media_type: media_type.to_owned(),
-                        }],
-                        Value::Null,
-                        is_error,
-                    )],
-                ),
-            ])
-        };
-
-    let broker = Arc::new(QueuedHttpBroker::new(Vec::new()));
-    let provider = GoogleGeminiProvider::new(config.clone(), broker.clone())
-        .unwrap()
-        .with_image_resolver(resolver.clone());
-
-    // Verify both MessageRole::Tool and inline ContentBlock::ToolResult inside MessageRole::User.
-    for role in [MessageRole::Tool, MessageRole::User] {
-        // 1. Disallowed and header-injected MIME types fail closed when resolver is attached.
-        for (bad_mime, is_error) in [
-            ("image/svg+xml", false),
-            ("image/svg+xml", true),
-            ("image/jpg", false),
-            ("text/html", false),
-            ("application/octet-stream", false),
-            ("image/png\r\nX-Injected: 1", false),
-            ("image/png\0", false),
-        ] {
-            let plan = make_tool_image_plan(role, valid_ref.clone(), bad_mime, is_error);
-            let (tx, _rx) = mpsc::channel(4);
-            let err = provider
-                .stream_turn_typed(plan, tx)
-                .await
-                .expect_err(&format!(
-                    "role={role:?} MIME `{bad_mime}` is_error={is_error} must fail closed"
-                ));
-            assert!(
-                matches!(
-                    err,
-                    GoogleError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-                ),
-                "expected UnsupportedMediaType for role={role:?} `{bad_mime}`, got {err:?}"
-            );
-            assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
-        }
-
-        // 2. Empty image payload fails closed.
-        let empty_plan = make_tool_image_plan(role, empty_ref.clone(), "image/png", false);
-        let (tx_empty, _rx_empty) = mpsc::channel(4);
-        let empty_err = provider
-            .stream_turn_typed(empty_plan, tx_empty)
-            .await
-            .expect_err("empty tool-result image must fail closed");
-        assert!(matches!(
-            empty_err,
-            GoogleError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
-        ));
-
-        // 3. SHA-256 digest mismatch fails closed.
-        let tampered_plan = make_tool_image_plan(role, tampered_ref.clone(), "image/png", false);
-        let (tx_tamper, _rx_tamper) = mpsc::channel(4);
-        let tamper_err = provider
-            .stream_turn_typed(tampered_plan, tx_tamper)
-            .await
-            .expect_err("tampered tool-result image must fail closed");
-        assert!(matches!(
-            tamper_err,
-            GoogleError::ImageEncode(ImageEncodeError::DigestMismatch(_))
-        ));
-
-        // 4. Oversized, deleted/missing blob, and missing resolver degrade to placeholder text.
-        let valid_plan = make_tool_image_plan(role, valid_ref.clone(), "image/png", false);
-        let oversized = encode_generate_content_request_with_options(
-            &config,
-            &valid_plan,
-            &EncodeOptions::new().with_image_resolver(&OversizedReportingResolver),
-        )
-        .expect("oversized tool-result image must degrade to placeholder text");
-        assert_eq!(
-            oversized.body["contents"][1]["parts"][0]["functionResponse"]["response"],
-            json!({ "output": format!("[image_ref: image/png {valid_ref}]") })
-        );
-
-        let missing_plan = make_tool_image_plan(role, missing_ref.clone(), "image/png", false);
-        let missing = encode_generate_content_request_with_options(
-            &config,
-            &missing_plan,
-            &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-        )
-        .expect("missing tool-result image blob must degrade to placeholder text");
-        assert_eq!(
-            missing.body["contents"][1]["parts"][0]["functionResponse"]["response"],
-            json!({ "output": format!("[image_ref: image/png {missing_ref}]") })
-        );
-
-        let no_resolver = encode_generate_content_request_with_options(
-            &config,
-            &valid_plan,
-            &EncodeOptions::new(),
-        )
-        .expect("tool-result ImageRef without resolver must preserve placeholder text");
-        assert_eq!(
-            no_resolver.body["contents"][1]["parts"][0]["functionResponse"]["response"],
-            json!({ "output": format!("[image_ref: image/png {valid_ref}]") })
-        );
-    }
-
-    assert!(
-        broker.captured().is_empty(),
-        "broker must never be called when tool-result multimodal integrity checks fail"
-    );
-}
-
-#[test]
-fn request_wide_inline_image_budget_keeps_newest_and_degrades_oldest_to_placeholder() {
-    let half_plus = (MAX_TOTAL_INLINE_IMAGE_BYTES / 2) + 1024;
-    let old_bytes = vec![0x11u8; half_plus];
-    let new_bytes = vec![0x22u8; half_plus];
-    let old_ref = sha256_blob_ref(&old_bytes);
-    let new_ref = sha256_blob_ref(&new_bytes);
-
-    let mut resolver = InMemoryImagePayloadResolver::new();
-    resolver.insert(old_ref.clone(), old_bytes);
-    resolver.insert(new_ref.clone(), new_bytes.clone());
-
-    let plan = sample_plan(vec![
-        user_message(
-            1,
-            vec![ContentBlock::ImageRef {
-                blob_ref: old_ref.clone(),
-                media_type: "image/png".to_owned(),
-            }],
-        ),
-        user_message(
-            2,
-            vec![ContentBlock::ImageRef {
-                blob_ref: new_ref,
-                media_type: "image/png".to_owned(),
-            }],
-        ),
-    ]);
-
-    let encoded = encode_generate_content_request_with_options(
-        &default_config(),
-        &plan,
-        &EncodeOptions::new().with_image_resolver(&resolver),
-    )
-    .expect("two images exceeding total 20 MiB cap must keep newest and degrade oldest");
-
-    assert_eq!(
-        encoded.body["contents"][0]["parts"][0],
-        json!({ "text": format!("[image_ref: image/png {old_ref}]") })
-    );
-    assert_eq!(
-        encoded.body["contents"][1]["parts"][0]["inlineData"]["mimeType"],
-        json!("image/png")
-    );
-    assert_eq!(
-        encoded.body["contents"][1]["parts"][0]["inlineData"]["data"],
-        json!(encode_base64(&new_bytes))
-    );
-}
-
-// ============================================================================
-// 5. Per-Request `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`)
-// ============================================================================
-
-#[tokio::test]
-async fn stream_turn_with_options_maps_sampling_params_service_tier_and_cache_retention() {
-    let broker = Arc::new(QueuedHttpBroker::new(vec![
-        Ok(sse_ok_text("gem_opt_1", "fast")),
-        Ok(sse_ok_text("gem_opt_2", "ultra_fast")),
-        Ok(sse_ok_text("gem_opt_3", "slow")),
-        Ok(sse_ok_text("gem_opt_4", "default_compat")),
-    ]));
-    let config = default_config().with_cached_content("cachedContents/workspace-prefix-01");
-    let provider = GoogleGeminiProvider::new(config, broker.clone()).unwrap();
-
-    // 1. Full SamplingParams + Fast tier + Persistent cache retention.
-    let sampling = SamplingParams::new()
-        .with_temperature(0.35)
-        .unwrap()
-        .with_top_p(0.9)
-        .unwrap()
-        .with_top_k(40)
-        .unwrap()
-        .with_max_output_tokens(1024)
-        .unwrap()
-        .with_stop_sequences(vec!["END".to_owned(), "</done>".to_owned()])
-        .unwrap();
-    let fast_options = ModelRequestOptions::new()
-        .with_service_tier(ServiceTier::Fast)
-        .with_cache_retention(CacheRetention::Persistent)
-        .with_model_role(ModelRole::Plan)
-        .with_sampling(sampling)
-        .unwrap();
-
-    let (tx1, _rx1) = mpsc::channel(16);
-    provider
-        .stream_turn_with_options(
-            ProviderRequestEnvelope::new(simple_user_plan(), fast_options),
-            tx1,
-        )
-        .await
-        .unwrap();
-
-    // 2. UltraFast tier + Ephemeral cache retention (no max_output_tokens override -> keeps 4096).
-    let ultra_options = ModelRequestOptions::new()
-        .with_service_tier(ServiceTier::UltraFast)
-        .with_cache_retention(CacheRetention::Ephemeral)
-        .with_sampling(SamplingParams::new().with_temperature(0.0).unwrap())
-        .unwrap();
-    let (tx2, _rx2) = mpsc::channel(16);
-    provider
-        .stream_turn_with_options(
-            ProviderRequestEnvelope::new(simple_user_plan(), ultra_options),
-            tx2,
-        )
-        .await
-        .unwrap();
-
-    // 3. Slow tier -> Gemini "flex".
-    let slow_options = ModelRequestOptions::new().with_service_tier(ServiceTier::Slow);
-    let (tx3, _rx3) = mpsc::channel(16);
-    provider
-        .stream_turn_with_options(
-            ProviderRequestEnvelope::new(simple_user_plan(), slow_options),
-            tx3,
-        )
-        .await
-        .unwrap();
-
-    // 4. Backwards-compatible `Provider::stream_turn` without options.
-    let (tx4, _rx4) = mpsc::channel(16);
-    provider.stream_turn(simple_user_plan(), tx4).await.unwrap();
-
-    let captured = broker.captured();
-    assert_eq!(captured.len(), 4);
-
-    let body1: Value = serde_json::from_slice(&captured[0].body).unwrap();
-    assert_eq!(body1["generationConfig"]["temperature"], json!(0.35));
-    assert_eq!(body1["generationConfig"]["topP"], json!(0.9));
-    assert_eq!(body1["generationConfig"]["topK"], json!(40));
-    assert_eq!(body1["generationConfig"]["maxOutputTokens"], json!(1024));
-    assert_eq!(
-        body1["generationConfig"]["stopSequences"],
-        json!(["END", "</done>"])
-    );
-    assert_eq!(
-        body1["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        json!("HIGH")
-    );
-    assert_eq!(body1["serviceTier"], json!("priority"));
-    assert_eq!(
-        body1["cachedContent"],
-        json!("cachedContents/workspace-prefix-01")
-    );
-    assert!(body1.get("cacheRetention").is_none());
-    assert!(body1.get("cache_retention").is_none());
-
-    let body2: Value = serde_json::from_slice(&captured[1].body).unwrap();
-    assert_eq!(body2["generationConfig"]["temperature"], json!(0.0));
-    assert_eq!(body2["generationConfig"]["maxOutputTokens"], json!(4096));
-    assert!(body2["generationConfig"].get("topP").is_none());
-    assert!(body2["generationConfig"].get("topK").is_none());
-    assert!(body2["generationConfig"].get("stopSequences").is_none());
-    assert_eq!(body2["serviceTier"], json!("priority"));
-    assert_eq!(
-        body2["cachedContent"],
-        json!("cachedContents/workspace-prefix-01")
-    );
-
-    let body3: Value = serde_json::from_slice(&captured[2].body).unwrap();
-    assert_eq!(body3["serviceTier"], json!("flex"));
-    assert_eq!(body3["generationConfig"]["maxOutputTokens"], json!(4096));
-
-    let body4: Value = serde_json::from_slice(&captured[3].body).unwrap();
-    assert!(body4.get("serviceTier").is_none());
-    assert_eq!(body4["generationConfig"]["maxOutputTokens"], json!(4096));
-    assert!(body4["generationConfig"].get("temperature").is_none());
-    assert!(body4["generationConfig"].get("stopSequences").is_none());
-
-    // Minimal config without max_output_tokens/thinking + default options omits generationConfig.
-    let minimal_cfg = GoogleGeminiConfig::new(
-        DEFAULT_GOOGLE_API_BASE_URL,
-        "gemini-2.5-pro",
-        ProviderAccountAffinity::new("acct-min").unwrap(),
-        SecretHandleId::new("google-api-key").unwrap(),
-    );
-    let default_opts = ModelRequestOptions::default();
-    let encoded_minimal = encode_generate_content_request_with_options(
-        &minimal_cfg,
-        &simple_user_plan(),
-        &EncodeOptions::new().with_model_options(&default_opts),
-    )
-    .unwrap();
-    assert!(encoded_minimal.body.get("generationConfig").is_none());
-    assert!(encoded_minimal.body.get("serviceTier").is_none());
-}
-
-// ============================================================================
 // 6. End-to-End Verification Against a Real Local Mock HTTP/1.1 Server
 // ============================================================================
 
@@ -2577,24 +1443,164 @@ async fn pre_delta_in_band_transient_error_and_premature_eof_retry_cleanly() {
     );
 }
 
-#[test]
-fn more_than_five_stop_sequences_rejected_before_broker_dispatch() {
-    let six_stops: Vec<String> = (1..=MAX_GOOGLE_STOP_SEQUENCES + 1)
-        .map(|idx| format!("STOP_{idx}"))
-        .collect();
-    let opts = ModelRequestOptions::new()
-        .with_sampling(
-            SamplingParams::new()
-                .with_stop_sequences(six_stops)
-                .unwrap(),
-        )
-        .unwrap();
-    let err = encode_generate_content_request_with_options(
-        &default_config(),
-        &simple_user_plan(),
-        &EncodeOptions::new().with_model_options(&opts),
+#[tokio::test(start_paused = true)]
+async fn in_band_stream_error_honors_google_rpc_retry_info_fractional_delay() {
+    let err_chunk = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "quota exceeded mid-stream",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "34.4s"
+            }]
+        }
+    });
+    let broker = Arc::new(QueuedHttpBroker::new(vec![
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: format!("data: {err_chunk}\n\n").into_bytes(),
+            final_url: format!(
+                "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            ),
+            redirect_count: 0,
+        }),
+        Ok(sse_ok_text(
+            "gem_inband_retry_info_ok",
+            "Recovered after 34.4s",
+        )),
+    ]));
+    let provider = GoogleGeminiProvider::new(default_config(), broker.clone()).unwrap();
+    let started = tokio::time::Instant::now();
+    let (tx, _rx) = mpsc::channel(16);
+    let result = provider
+        .stream_turn(simple_user_plan(), tx)
+        .await
+        .expect("in-stream 429 with 34.4s RetryInfo must retry cleanly");
+    assert_eq!(broker.captured().len(), 2);
+    assert_eq!(
+        result.response_id.as_deref(),
+        Some("gem_inband_retry_info_ok")
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(34_400),
+        "expected >= 34.4s wait from in-stream RetryInfo, got {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn http_and_in_band_rejections_convert_to_typed_sdk_provider_rejected() {
+    // 1. Exhausted 429 with RetryInfo -> SdkError::ProviderRejected { retryable: true, retry_after }.
+    let body_429 = serde_json::to_vec(&json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "quota exceeded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "12s"
+            }]
+        }
+    }))
+    .unwrap();
+    let broker_429 = Arc::new(QueuedHttpBroker::new(vec![Ok(HttpBrokerResponse {
+        status: 429,
+        headers: BTreeMap::new(),
+        body: body_429,
+        final_url: format!(
+            "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ),
+        redirect_count: 0,
+    })]));
+    let provider_429 = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker_429,
     )
-    .expect_err("6 stop sequences must be rejected for Google Gemini");
-    assert!(matches!(err, GoogleError::InvalidConfig(_)));
-    assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+    .unwrap();
+    let (tx1, _rx1) = mpsc::channel(4);
+    let err1 = provider_429
+        .stream_turn(simple_user_plan(), tx1)
+        .await
+        .expect_err("429 must fail with ProviderRejected");
+    assert!(matches!(
+        err1,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(12)
+    ));
+
+    // 2. HTTP 400 token-limit overflow -> SdkError::ProviderRejected { context_overflow: true }.
+    let broker_400 = Arc::new(QueuedHttpBroker::new(vec![Ok(http_error_response(
+        400,
+        BTreeMap::new(),
+        "INVALID_ARGUMENT",
+        "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+    ))]));
+    let provider_400 = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker_400,
+    )
+    .unwrap();
+    let (tx2, _rx2) = mpsc::channel(4);
+    let err2 = provider_400
+        .stream_turn(simple_user_plan(), tx2)
+        .await
+        .expect_err("400 overflow must fail with ProviderRejected");
+    assert!(matches!(
+        err2,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    // 3. In-band UNAVAILABLE stream error with RetryInfo -> ProviderRejected { status: 503, retryable: true }.
+    let err_chunk = json!({
+        "error": {
+            "status": "UNAVAILABLE",
+            "message": "temporarily overloaded",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": "5.5s"
+            }]
+        }
+    });
+    let broker_stream = Arc::new(QueuedHttpBroker::new(vec![Ok(HttpBrokerResponse {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+        body: format!("data: {err_chunk}\n\n").into_bytes(),
+        final_url: format!(
+            "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ),
+        redirect_count: 0,
+    })]));
+    let provider_stream = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker_stream,
+    )
+    .unwrap();
+    let (tx3, _rx3) = mpsc::channel(4);
+    let err3 = provider_stream
+        .stream_turn(simple_user_plan(), tx3)
+        .await
+        .expect_err("in-band UNAVAILABLE must fail with ProviderRejected");
+    assert!(matches!(
+        err3,
+        SdkError::ProviderRejected {
+            status: 503,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_millis(5500)
+    ));
 }

@@ -1198,7 +1198,7 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
         .await
         .expect_err("an in-band error must fail")
     {
-        GoogleError::ProviderResponseFailed { code, message } => {
+        GoogleError::ProviderResponseFailed { code, message, .. } => {
             let code = code.unwrap();
             assert!(code.starts_with("[REDACTED] c"), "{code}");
             assert!(code.len() <= 131, "{}", code.len());
@@ -1246,6 +1246,7 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
             status,
             provider_code,
             body_excerpt,
+            ..
         } => {
             assert_eq!(status, 401);
             assert_eq!(provider_code.as_deref(), Some("UNAUTHENTICATED"));
@@ -1665,6 +1666,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("UNAVAILABLE".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );

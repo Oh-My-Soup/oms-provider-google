@@ -37,11 +37,11 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-pub use self::options::{MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES};
 use self::options::{
-    RequestImagePlan, ResolvedImagePart, build_generation_config, encode_service_tier,
-    encode_tool_outcome_parts, image_placeholder_text,
+    ImageSlotKey, RequestImagePlan, ResolvedImagePart, build_generation_config,
+    encode_service_tier, encode_tool_outcome_parts, image_placeholder_text,
 };
+pub use self::options::{MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES};
 use crate::{
     config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
@@ -166,14 +166,18 @@ pub fn encode_function_declaration(desc: &ToolDescriptor) -> Value {
 /// (`{"output": ...}` on success, `{"error": "<non-empty>"}` on error/denial/cancel/unknown),
 /// formatting any [`ContentBlock::ImageRef`] blocks as `[image_ref: ...]` placeholder text.
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> Value {
-    encode_tool_outcome_parts(
+    match encode_tool_outcome_parts::<std::convert::Infallible>(
         outcome,
         |_, blob_ref, media_type| {
-            ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type))
+            Ok(ResolvedImagePart::Placeholder(image_placeholder_text(
+                blob_ref, media_type,
+            )))
         },
         None,
-    )
-    .0
+    ) {
+        Ok(encoded) => encoded.response,
+        Err(never) => match never {},
+    }
 }
 
 /// Convenience wrapper around [`encode_generate_content_request_with_options`].
@@ -283,7 +287,7 @@ pub fn encode_generate_content_request_with_options(
     }
 
     let supports_fn_resp_parts = model_supports_function_response_parts(model);
-    let image_plan =
+    let mut image_plan =
         RequestImagePlan::resolve(&plan.messages, msg_start_idx, options.image_resolver)?;
 
     // 5. Encode `contents` (`user` and `model` turns).
@@ -319,7 +323,15 @@ pub fn encode_generate_content_request_with_options(
                         } => {
                             parts.push(
                                 image_plan
-                                    .get((idx, block_idx, None), blob_ref, media_type)
+                                    .take(
+                                        ImageSlotKey {
+                                            message: idx,
+                                            block: block_idx,
+                                            tool_result_part: None,
+                                        },
+                                        blob_ref,
+                                        media_type,
+                                    )?
                                     .into_content_part(),
                             );
                         }
@@ -351,7 +363,7 @@ pub fn encode_generate_content_request_with_options(
                         &call_meta_by_logical,
                         &resolved_replay.correlations_by_logical,
                         &expected_call_order,
-                        &image_plan,
+                        &mut image_plan,
                         supports_fn_resp_parts,
                     )?;
                     if !encoded_responses.function_response_parts.is_empty() {
@@ -386,7 +398,7 @@ pub fn encode_generate_content_request_with_options(
                     .get(&idx)
                     .map_or(&[][..], Vec::as_slice);
 
-                let parts = encode_model_parts(msg, idx, signed_records, &image_plan)?;
+                let parts = encode_model_parts(msg, idx, signed_records, &mut image_plan)?;
                 if !parts.is_empty() {
                     contents.push(json!({
                         "role": "model",
@@ -419,7 +431,7 @@ pub fn encode_generate_content_request_with_options(
                     &call_meta_by_logical,
                     &resolved_replay.correlations_by_logical,
                     &expected_call_order,
-                    &image_plan,
+                    &mut image_plan,
                     supports_fn_resp_parts,
                 )?;
                 if !encoded_responses.function_response_parts.is_empty() {
@@ -514,7 +526,7 @@ fn encode_model_parts(
     msg: &CanonicalMessage,
     msg_idx: usize,
     signed_records: &[GoogleSignedPartRecord],
-    image_plan: &RequestImagePlan,
+    image_plan: &mut RequestImagePlan,
 ) -> Result<Vec<Value>, GoogleError> {
     let mut signed: Vec<&GoogleSignedPartRecord> = signed_records.iter().collect();
     signed.sort_by_key(|record| record.part_index);
@@ -532,7 +544,15 @@ fn encode_model_parts(
                 blob_ref,
                 media_type,
             } => image_plan
-                .get((msg_idx, block_idx, None), blob_ref, media_type)
+                .take(
+                    ImageSlotKey {
+                        message: msg_idx,
+                        block: block_idx,
+                        tool_result_part: None,
+                    },
+                    blob_ref,
+                    media_type,
+                )?
                 .into_content_part(),
             ContentBlock::ArtifactRef {
                 blob_ref,
@@ -827,7 +847,7 @@ fn encode_ordered_function_responses(
     call_meta_by_logical: &HashMap<LogicalCallId, (String, Option<ProviderCallId>)>,
     correlations_by_logical: &HashMap<LogicalCallId, GoogleCallCorrelation>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>, String)],
-    image_plan: &RequestImagePlan,
+    image_plan: &mut RequestImagePlan,
     supports_function_response_parts: bool,
 ) -> Result<EncodedFunctionResponses, GoogleError> {
     let mut resolved: Vec<ResolvedToolResponse<'_>> = Vec::with_capacity(results.len());
@@ -901,17 +921,22 @@ fn encode_ordered_function_responses(
         }
         let label_counter =
             (!supports_function_response_parts).then_some(&mut legacy_image_counter);
-        let (response_obj, inline_images) = encode_tool_outcome_parts(
+        let encoded = encode_tool_outcome_parts(
             &item.result.outcome,
             |sub_idx, blob_ref, media_type| {
-                image_plan.get(
-                    (item.msg_idx, item.block_idx, Some(sub_idx)),
+                image_plan.take(
+                    ImageSlotKey {
+                        message: item.msg_idx,
+                        block: item.block_idx,
+                        tool_result_part: Some(sub_idx),
+                    },
                     blob_ref,
                     media_type,
                 )
             },
             label_counter,
-        );
+        )?;
+        let (response_obj, inline_images) = (encoded.response, encoded.inline_images);
         let mut fr = Map::new();
         fr.insert("name".to_owned(), Value::String(item.tool_name));
         fr.insert("response".to_owned(), response_obj);

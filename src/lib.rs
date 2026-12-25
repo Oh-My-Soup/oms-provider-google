@@ -21,9 +21,11 @@
 //!   (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` honoring `Retry-After`) and benign empty
 //!   completions strictly before any observable assistant delta is emitted downstream.
 //! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks
-//!   into native Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts within a 20 MiB
-//!   per-request byte budget (newest first), degrading unavailable, oversized, `image/gif`, or
-//!   unconfigured-resolver references to `[image_ref: ...]` placeholder text.
+//!   into native Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts within a 16 MiB
+//!   per-request base64 byte budget (newest first, leaving headroom below Google's 20 MB inline
+//!   request limit), degrading unavailable, oversized, empty, unsupported MIME (`image/gif`,
+//!   etc.), or unconfigured-resolver references to `[image_ref: ...]` placeholder text while
+//!   keeping non-content-addressed refs and digest mismatches fail-closed.
 //! - **Per-Request `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `SamplingParams` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`)
 //!   into `generationConfig` (enforcing Gemini's 5-stop-sequence limit) and `ServiceTier` onto

@@ -9,8 +9,7 @@ use oms_contracts::{
     ServiceTier, ToolOutcome,
 };
 use oms_provider_support::media::{
-    AllowedImageMime, ImageEncodeError, ImagePayloadResolver, MAX_INLINE_IMAGE_BYTES,
-    resolve_and_encode_image_ref,
+    AllowedImageMime, ImageEncodeError, ImagePayloadResolver, resolve_and_encode_image_ref,
 };
 use serde_json::{Map, Value, json};
 
@@ -19,12 +18,15 @@ use crate::{config::GoogleGeminiConfig, error::GoogleError};
 /// Maximum number of `stopSequences` accepted by the Google Gemini `GenerateContent` API.
 pub const MAX_GOOGLE_STOP_SEQUENCES: usize = 5;
 
-/// Total raw byte budget across all inline `inlineData` images in a single Gemini request (`CS-37`).
+/// Total base64-encoded byte budget across all inline `inlineData` images in a single Gemini
+/// `GenerateContent` request (`CS-37`).
 ///
-/// Images are budgeted newest-first; once this cap is reached, older images degrade cleanly to
-/// `[image_ref: <mime> <blob_ref>]` placeholder text so long sessions stay within Gemini's
-/// 20 MB request payload limit.
-pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = MAX_INLINE_IMAGE_BYTES;
+/// Follows Google's 20 MB inline request ceiling for `generateContent` image understanding
+/// (rather than the 100 MB File API upload ceiling), counting wire-encoded base64 bytes and
+/// reserving > 3.2 MB of headroom below 20 MB for prompt text and JSON framing. Images are
+/// budgeted newest-first; once this cap is reached, older images degrade cleanly to
+/// `[image_ref: <mime> <blob_ref>]` placeholder text.
+pub const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Result of resolving one [`ContentBlock::ImageRef`] slot for wire encoding.
 #[derive(Debug, Clone)]
@@ -47,36 +49,41 @@ impl ResolvedImagePart {
     }
 }
 
-/// Stable coordinate of an [`ContentBlock::ImageRef`] inside `plan.messages`:
-/// `(message_index, block_index, optional_tool_output_sub_block_index)`.
-pub(super) type ImageSlotKey = (usize, usize, Option<usize>);
+/// Stable coordinate of a [`ContentBlock::ImageRef`] inside `plan.messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ImageSlotKey {
+    pub(super) message: usize,
+    pub(super) block: usize,
+    pub(super) tool_result_part: Option<usize>,
+}
 
 /// Pre-resolved multimodal image table enforcing [`MAX_TOTAL_INLINE_IMAGE_BYTES`] newest-first.
-pub(super) struct RequestImagePlan {
-    resolved: HashMap<ImageSlotKey, ResolvedImagePart>,
+pub(super) enum RequestImagePlan {
+    /// No [`ImagePayloadResolver`] was configured; every `ImageRef` degrades to placeholder text.
+    NoResolver,
+    /// All reachable `ImageRef` slots have been resolved or degraded into owned wire parts.
+    Resolved(HashMap<ImageSlotKey, ResolvedImagePart>),
 }
 
 impl RequestImagePlan {
     /// Resolve all [`ContentBlock::ImageRef`] occurrences from `msg_start_idx..` newest-first.
     ///
-    /// - When `image_resolver` is `None`, every image degrades to `[image_ref: ...]` placeholder
-    ///   text so sessions remain operable without a configured resolver.
+    /// - When `image_resolver` is `None`, returns [`Self::NoResolver`] so every image degrades to
+    ///   `[image_ref: ...]` placeholder text and sessions remain operable without a resolver.
     /// - When `image_resolver` is `Some`:
-    ///   - Fails closed on disallowed/injected MIME types, empty payloads, non-content-addressed
-    ///     `BlobRef`s, and SHA-256 digest mismatches.
-    ///   - Degrades `image/gif` (not supported by Gemini), missing/evicted blobs, single images
-    ///     larger than [`MAX_INLINE_IMAGE_BYTES`], and older images beyond
-    ///     [`MAX_TOTAL_INLINE_IMAGE_BYTES`] to placeholder text so session history never bricks
-    ///     subsequent turns.
+    ///   - Fails closed on non-content-addressed `BlobRef`s and SHA-256 digest mismatches.
+    ///   - Degrades unsupported/disallowed MIME types (including `image/gif` and legacy
+    ///     `application/octet-stream`), empty payloads, missing/evicted blobs, single images
+    ///     exceeding the inline cap, and older images beyond [`MAX_TOTAL_INLINE_IMAGE_BYTES`]
+    ///     (measured in base64-encoded wire bytes) to placeholder text so session history never
+    ///     bricks subsequent turns.
     pub(super) fn resolve(
         messages: &[CanonicalMessage],
         msg_start_idx: usize,
         image_resolver: Option<&dyn ImagePayloadResolver>,
     ) -> Result<Self, GoogleError> {
         let Some(resolver) = image_resolver else {
-            return Ok(Self {
-                resolved: HashMap::new(),
-            });
+            return Ok(Self::NoResolver);
         };
 
         let mut slots: Vec<(ImageSlotKey, &BlobRef, &str)> = Vec::new();
@@ -88,7 +95,15 @@ impl RequestImagePlan {
                             ContentBlock::ImageRef {
                                 blob_ref,
                                 media_type,
-                            } => slots.push(((msg_idx, block_idx, None), blob_ref, media_type)),
+                            } => slots.push((
+                                ImageSlotKey {
+                                    message: msg_idx,
+                                    block: block_idx,
+                                    tool_result_part: None,
+                                },
+                                blob_ref,
+                                media_type,
+                            )),
                             ContentBlock::ToolResult(result) => {
                                 collect_tool_outcome_image_slots(
                                     msg_idx,
@@ -112,7 +127,15 @@ impl RequestImagePlan {
                             media_type,
                         } = block
                         {
-                            slots.push(((msg_idx, block_idx, None), blob_ref, media_type));
+                            slots.push((
+                                ImageSlotKey {
+                                    message: msg_idx,
+                                    block: block_idx,
+                                    tool_result_part: None,
+                                },
+                                blob_ref,
+                                media_type,
+                            ));
                         }
                     }
                 }
@@ -132,14 +155,27 @@ impl RequestImagePlan {
         }
 
         let mut encoded_slots = HashMap::with_capacity(slots.len());
-        let mut used_bytes: usize = 0;
+        let mut used_encoded_bytes: usize = 0;
         let mut budget_exhausted = false;
 
-        // Walk newest -> oldest so recent images consume the 20 MiB budget first and older
+        // Walk newest -> oldest so recent images consume the 16 MiB base64 budget first and older
         // screenshots degrade cleanly to placeholder text once the cap is reached.
         for (key, blob_ref, media_type) in slots.into_iter().rev() {
-            let parsed_mime = AllowedImageMime::parse(media_type)?;
-            if parsed_mime == AllowedImageMime::Gif || budget_exhausted {
+            if budget_exhausted {
+                encoded_slots.insert(
+                    key,
+                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
+                );
+                continue;
+            }
+            let Ok(parsed_mime) = AllowedImageMime::parse(media_type) else {
+                encoded_slots.insert(
+                    key,
+                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
+                );
+                continue;
+            };
+            if parsed_mime == AllowedImageMime::Gif {
                 encoded_slots.insert(
                     key,
                     ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
@@ -149,9 +185,10 @@ impl RequestImagePlan {
 
             match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
                 Ok(encoded) => {
-                    if let Some(next_total) = used_bytes.checked_add(encoded.raw_byte_len()) {
+                    let wire_len = encoded.base64_data().len();
+                    if let Some(next_total) = used_encoded_bytes.checked_add(wire_len) {
                         if next_total <= MAX_TOTAL_INLINE_IMAGE_BYTES {
-                            used_bytes = next_total;
+                            used_encoded_bytes = next_total;
                             encoded_slots.insert(
                                 key,
                                 ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
@@ -169,7 +206,9 @@ impl RequestImagePlan {
                 }
                 Err(
                     ImageEncodeError::MissingPayload { .. }
-                    | ImageEncodeError::PayloadTooLarge { .. },
+                    | ImageEncodeError::PayloadTooLarge { .. }
+                    | ImageEncodeError::UnsupportedMediaType { .. }
+                    | ImageEncodeError::EmptyPayload { .. },
                 ) => {
                     encoded_slots.insert(
                         key,
@@ -179,30 +218,35 @@ impl RequestImagePlan {
                     );
                 }
                 Err(
-                    err @ (ImageEncodeError::UnsupportedMediaType { .. }
-                    | ImageEncodeError::EmptyPayload { .. }
-                    | ImageEncodeError::NotContentAddressed { .. }
+                    err @ (ImageEncodeError::NotContentAddressed { .. }
                     | ImageEncodeError::DigestMismatch(_)),
                 ) => return Err(GoogleError::ImageEncode(err)),
             }
         }
 
-        Ok(Self {
-            resolved: encoded_slots,
-        })
+        Ok(Self::Resolved(encoded_slots))
     }
 
-    /// Look up the resolved part for `key`, falling back to placeholder text when absent
-    /// (for example when no `ImagePayloadResolver` was configured).
-    pub(super) fn get(
-        &self,
+    /// Take ownership of the resolved part for `key` without cloning base64 image payloads.
+    ///
+    /// Returns placeholder text under [`Self::NoResolver`]; fails closed if a pre-resolved key is
+    /// unexpectedly absent under [`Self::Resolved`].
+    pub(super) fn take(
+        &mut self,
         key: ImageSlotKey,
         blob_ref: &BlobRef,
         media_type: &str,
-    ) -> ResolvedImagePart {
-        self.resolved.get(&key).cloned().unwrap_or_else(|| {
-            ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type))
-        })
+    ) -> Result<ResolvedImagePart, GoogleError> {
+        match self {
+            Self::NoResolver => Ok(ResolvedImagePart::Placeholder(image_placeholder_text(
+                blob_ref, media_type,
+            ))),
+            Self::Resolved(slots) => slots.remove(&key).ok_or_else(|| {
+                GoogleError::InvalidConfig(format!(
+                    "internal encoder mismatch: missing pre-resolved image slot {key:?}"
+                ))
+            }),
+        }
     }
 }
 
@@ -221,7 +265,15 @@ fn collect_tool_outcome_image_slots<'a>(
             media_type,
         } = block
         {
-            out.push(((msg_idx, block_idx, Some(sub_idx)), blob_ref, media_type));
+            out.push((
+                ImageSlotKey {
+                    message: msg_idx,
+                    block: block_idx,
+                    tool_result_part: Some(sub_idx),
+                },
+                blob_ref,
+                media_type,
+            ));
         }
     }
 }
@@ -265,6 +317,12 @@ fn format_completed_tool_response(
     }
 }
 
+/// Encoded Gemini `functionResponse.response` JSON object plus any resolved inline image parts.
+pub(super) struct EncodedToolOutcome {
+    pub(super) response: Value,
+    pub(super) inline_images: Vec<(Option<String>, Value)>,
+}
+
 /// Single implementation encoding a canonical [`ToolOutcome`] into Gemini's
 /// `functionResponse.response` JSON object plus any resolved native `inlineData` parts (`CS-85`).
 ///
@@ -272,11 +330,11 @@ fn format_completed_tool_response(
 /// label embedded both in `response.output` and paired with its returned `inlineData` part so
 /// older Gemini models (which lack `functionResponse.parts`) can correlate images delivered in a
 /// separate follow-up `user` turn.
-pub(super) fn encode_tool_outcome_parts(
+pub(super) fn encode_tool_outcome_parts<E>(
     outcome: &ToolOutcome,
-    mut resolve_image: impl FnMut(usize, &BlobRef, &str) -> ResolvedImagePart,
+    mut resolve_image: impl FnMut(usize, &BlobRef, &str) -> Result<ResolvedImagePart, E>,
     mut next_image_label: Option<&mut usize>,
-) -> (Value, Vec<(Option<String>, Value)>) {
+) -> Result<EncodedToolOutcome, E> {
     match outcome {
         ToolOutcome::Completed { output } => {
             let mut text_segments: Vec<String> = Vec::new();
@@ -298,7 +356,7 @@ pub(super) fn encode_tool_outcome_parts(
                     ContentBlock::ImageRef {
                         blob_ref,
                         media_type,
-                    } => match resolve_image(sub_idx, blob_ref, media_type) {
+                    } => match resolve_image(sub_idx, blob_ref, media_type)? {
                         ResolvedImagePart::Placeholder(placeholder) => {
                             text_segments.push(placeholder);
                         }
@@ -318,13 +376,16 @@ pub(super) fn encode_tool_outcome_parts(
                     | ContentBlock::ToolResult(_) => {}
                 }
             }
-            let response_obj = format_completed_tool_response(
+            let response = format_completed_tool_response(
                 &text_segments,
                 &output.details_json,
                 output.is_error,
                 inline_images.len(),
             );
-            (response_obj, inline_images)
+            Ok(EncodedToolOutcome {
+                response,
+                inline_images,
+            })
         }
         ToolOutcome::Failed {
             error_code,
@@ -341,15 +402,15 @@ pub(super) fn encode_tool_outcome_parts(
             } else {
                 error_code.as_str()
             };
-            (
-                json!({
+            Ok(EncodedToolOutcome {
+                response: json!({
                     "error": non_empty,
                     "status": "failed",
                     "error_code": code,
                     "retryable": retryable,
                 }),
-                Vec::new(),
-            )
+                inline_images: Vec::new(),
+            })
         }
         ToolOutcome::Denied {
             reason,
@@ -360,14 +421,14 @@ pub(super) fn encode_tool_outcome_parts(
             } else {
                 reason.as_str()
             };
-            (
-                json!({
+            Ok(EncodedToolOutcome {
+                response: json!({
                     "error": non_empty,
                     "status": "denied",
                     "hard_denial": hard_denial,
                 }),
-                Vec::new(),
-            )
+                inline_images: Vec::new(),
+            })
         }
         ToolOutcome::Cancelled {
             reason,
@@ -378,14 +439,14 @@ pub(super) fn encode_tool_outcome_parts(
             } else {
                 reason.as_str()
             };
-            (
-                json!({
+            Ok(EncodedToolOutcome {
+                response: json!({
                     "error": non_empty,
                     "status": "cancelled",
                     "non_execution_proven": non_execution_proven,
                 }),
-                Vec::new(),
-            )
+                inline_images: Vec::new(),
+            })
         }
         ToolOutcome::OutcomeUnknown {
             reason,
@@ -396,14 +457,14 @@ pub(super) fn encode_tool_outcome_parts(
             } else {
                 reason.as_str()
             };
-            (
-                json!({
+            Ok(EncodedToolOutcome {
+                response: json!({
                     "error": non_empty,
                     "status": "outcome_unknown",
                     "last_observed_state": last_observed_state,
                 }),
-                Vec::new(),
-            )
+                inline_images: Vec::new(),
+            })
         }
     }
 }

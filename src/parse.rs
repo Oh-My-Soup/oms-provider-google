@@ -236,7 +236,12 @@ async fn ingest_chunk(
     // Top-level or in-band error object.
     if let Some(err_obj) = chunk.get("error").filter(|error| !error.is_null()) {
         let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Google Gemini API error");
-        return Err(GoogleError::ProviderResponseFailed { code, message });
+        let retry_after = crate::provider::parse_google_retry_delay_value(chunk);
+        return Err(GoogleError::ProviderResponseFailed {
+            code,
+            message,
+            retry_after,
+        });
     }
 
     if let Some(resp_id) = chunk
