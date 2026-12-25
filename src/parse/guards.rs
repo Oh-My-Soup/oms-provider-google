@@ -1,5 +1,5 @@
 //! Streaming thinking-loop detection and markup healing hooks for `oms-provider-google`
-//! (`P1-04`, RFC-0002 `CS-35`, `CS-37`).
+//! (RFC-0002 `CS-35`, `CS-37`).
 //!
 //! Wires [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] and
 //! [`oms_provider_support::stream_heal::StreamMarkupHealer`] directly into Gemini SSE and JSON
@@ -194,7 +194,6 @@ pub(super) enum HealedEmitOrder {
 pub(super) struct GuardedTextOutput {
     pub(super) chunk: StreamHealChunk,
     pub(super) order: HealedEmitOrder,
-    pub(super) healer_has_buffered_bytes: bool,
 }
 
 /// Maximum bytes retained in the rolling Harmony overlap buffer across chunks (`CS-37`).
@@ -476,14 +475,12 @@ impl StreamGuardState {
                     saw_stray_thinking_close: false,
                 },
                 order: HealedEmitOrder::TextThenThinking,
-                healer_has_buffered_bytes: false,
             });
         };
 
         let was_in_thinking = healer.in_thinking();
         let chunk = healer.push(piece);
         let now_in_thinking = healer.in_thinking();
-        let healer_has_buffered_bytes = healer.buffered_len() > 0;
         let order = if !was_in_thinking && now_in_thinking {
             HealedEmitOrder::TextThenThinking
         } else {
@@ -498,19 +495,15 @@ impl StreamGuardState {
             self.observe_reasoning(&chunk.thinking_delta)?;
         }
 
-        Ok(GuardedTextOutput {
-            chunk,
-            order,
-            healer_has_buffered_bytes,
-        })
+        Ok(GuardedTextOutput { chunk, order })
     }
 
-    /// Whether the active [`StreamMarkupHealer`] currently holds back any undecoded lookahead
-    /// bytes.
-    pub(super) fn has_buffered_text(&self) -> bool {
-        self.healer
-            .as_ref()
-            .is_some_and(|healer| healer.buffered_len() > 0)
+    /// Whether the active [`StreamMarkupHealer`] holds back lookahead bytes or remains in a
+    /// pending non-prose state (leaked thinking block, Harmony prefix/header/tool body, or `DSML`
+    /// envelope) where an unattached `thoughtSignature` must be deferred until visible text is
+    /// emitted or [`Self::flush_text`] runs.
+    pub(super) fn has_pending_healer_state(&self) -> bool {
+        self.healer.as_ref().is_some_and(healer_has_pending_state)
     }
 
     /// Reset the rolling Harmony scanner for reasoning deltas at non-coalescing thought part
@@ -519,17 +512,18 @@ impl StreamGuardState {
         self.thinking_harmony_scanner.reset();
     }
 
-    /// Flush held-back bytes and close any open [`StreamMarkupHealer`] state-machine states
-    /// (`InThinkingTag`, `InFencedThinking`, `InDsmlEnvelope`, `HarmonyToolBody`, dangling Harmony
-    /// prefixes) at a part boundary or stream EOF, and unconditionally reset the rolling visible
-    /// text Harmony scanner so unclosed fences or partial token tails cannot cross part
-    /// boundaries.
+    /// Flush held-back bytes, close any open [`StreamMarkupHealer`] states, and reset the healer
+    /// back to initial prose state (`VisibleProse`, column-0 line indent, unescaped) at a part
+    /// boundary or stream EOF. Unconditionally resets the rolling visible text Harmony scanner so
+    /// unclosed fences, inline code spans, line-indent/escape state, or partial token tails cannot
+    /// cross part boundaries.
     pub(super) fn flush_text(&mut self) -> Result<StreamHealChunk, GoogleError> {
         self.text_harmony_scanner.reset();
         let Some(ref mut healer) = self.healer else {
             return Ok(StreamHealChunk::default());
         };
         let tail = healer.flush();
+        healer.reset();
         self.notify_healed(&tail);
         if !tail.thinking_delta.is_empty() {
             self.observe_reasoning(&tail.thinking_delta)?;
@@ -619,6 +613,23 @@ impl StreamGuardState {
         }
         Ok(())
     }
+}
+
+fn healer_has_pending_state(healer: &StreamMarkupHealer) -> bool {
+    if healer.buffered_len() > 0 || healer.in_thinking() {
+        return true;
+    }
+    // `StreamMarkupHealer` can also hold pending non-prose prefix or suppression states with an
+    // empty lookahead buffer (such as Harmony header/tool-body states or `DSML` envelopes).
+    // Probing a clone with a single ordinary prose byte distinguishes all visible states (which
+    // pass `"x"` through verbatim with zero stripped tokens and zero holdback) from pending
+    // non-prose states.
+    let mut probe = healer.clone();
+    let probed = probe.push("x");
+    probed.text_delta != "x"
+        || probed.stripped_tokens > 0
+        || !probed.thinking_delta.is_empty()
+        || probe.buffered_len() > 0
 }
 
 fn sanitize_json_strings_recursive(value: &mut Value, depth: usize, stripped_count: &mut usize) {

@@ -202,7 +202,7 @@ pub async fn parse_generate_content_body(
 }
 
 /// Parse a non-streaming Gemini JSON response with explicit [`GoogleStreamGuardsConfig`] and
-/// [`GoogleStreamHooks`] (`P1-04`).
+/// [`GoogleStreamHooks`].
 pub async fn parse_generate_content_body_with_guards(
     json_bytes: &[u8],
     ctx: &ParseContext,
@@ -480,7 +480,9 @@ async fn ingest_part(
                     .as_deref()
                     .is_some_and(|existing| existing != incoming)
         });
-        if !allow_coalesce || sig_conflicts {
+        let starts_after_signed_text =
+            last_text_sig.is_some() && thought_sig.is_none() && !piece.is_empty();
+        if !allow_coalesce || sig_conflicts || starts_after_signed_text {
             flush_text_healer(acc, ctx, event_tx).await?;
             acc.text_coalesce_state = TextCoalesceState::StartNewPart;
         }
@@ -493,7 +495,7 @@ async fn ingest_part(
 
         if piece.is_empty() {
             if let Some(sig) = thought_sig {
-                if acc.guards.has_buffered_text() {
+                if acc.guards.has_pending_healer_state() {
                     acc.pending_text_signature = Some(sig);
                 } else {
                     append_text_part(acc, "", Some(sig), effective_allow_coalesce);
@@ -550,7 +552,7 @@ async fn ingest_part(
         }
 
         if let Some(remaining_sig) = effective_sig {
-            if guarded.healer_has_buffered_bytes {
+            if acc.guards.has_pending_healer_state() {
                 acc.pending_text_signature = Some(remaining_sig);
             } else {
                 append_text_part(acc, "", Some(remaining_sig), effective_allow_coalesce);
@@ -579,24 +581,43 @@ async fn flush_text_healer(
     let tail = acc.guards.flush_text()?;
     let mut pending_sig = acc.pending_text_signature.take();
     let flush_allow_coalesce = std::mem::take(&mut acc.text_coalesce_state).allows_coalesce();
-    acc.active_text_signature = None;
+    let active_sig = acc.active_text_signature.take();
 
-    if !tail.thinking_delta.is_empty() {
+    let emitted_thinking = !tail.thinking_delta.is_empty();
+    if emitted_thinking {
         emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, event_tx).await?;
     }
     if !tail.text_delta.is_empty() {
+        let coalesce_sig = if pending_sig.is_some() {
+            pending_sig.take()
+        } else if !emitted_thinking && flush_allow_coalesce {
+            match acc.parts.last() {
+                Some(PartState::Text {
+                    thought_signature: Some(existing),
+                    ..
+                }) if active_sig.as_deref() == Some(existing.as_str()) => active_sig,
+                _ => None,
+            }
+        } else {
+            None
+        };
         emit_text_delta(
             acc,
             tail.text_delta,
-            pending_sig.take(),
-            flush_allow_coalesce,
+            coalesce_sig,
+            flush_allow_coalesce && !emitted_thinking,
             ctx,
             event_tx,
         )
         .await?;
     }
     if let Some(remaining_sig) = pending_sig {
-        append_text_part(acc, "", Some(remaining_sig), flush_allow_coalesce);
+        append_text_part(
+            acc,
+            "",
+            Some(remaining_sig),
+            flush_allow_coalesce && !emitted_thinking,
+        );
     }
     Ok(())
 }
@@ -661,9 +682,7 @@ fn can_coalesce_thought_part(
                 origin: existing_origin,
                 ..
             }) if *existing_origin == origin
-                && (existing_sig.is_none()
-                    || thought_sig.is_none()
-                    || existing_sig.as_deref() == thought_sig)
+                && (existing_sig.is_none() || existing_sig.as_deref() == thought_sig)
         )
 }
 
@@ -676,8 +695,8 @@ fn append_thought_part(
 ) {
     // Coalesce consecutive streaming thought deltas of the same origin into the open Thought part
     // while retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
-    // within the same chunk, mixing native and healer-routed reasoning, or moving signatures
-    // across distinct blocks).
+    // within the same chunk, mixing native and healer-routed reasoning, or appending unsigned
+    // chunks into an already-signed block).
     let can_coalesce = can_coalesce_thought_part(
         acc.parts.last(),
         thought_sig.as_deref(),
@@ -718,7 +737,7 @@ fn append_text_part(
             Some(PartState::Text {
                 thought_signature: existing_sig,
                 ..
-            }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+            }) if existing_sig.is_none() || existing_sig == &thought_sig
         );
     if can_coalesce {
         if let Some(PartState::Text {
