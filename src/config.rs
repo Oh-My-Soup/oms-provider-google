@@ -716,6 +716,13 @@ pub(crate) fn parse_and_validate_raw_url(
             "{context} must start with https:// or http://"
         )));
     }
+    // Catches every parameter name that ends in `key`, such as `x-goog-api-key`, and keys in the
+    // path. Percent-encoded names are checked after parsing.
+    if raw.to_ascii_lowercase().contains("key=") {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} must NOT embed raw API keys; use SecretHandleId"
+        )));
+    }
 
     reject_raw_url_structure_hazards(raw, context)?;
 
