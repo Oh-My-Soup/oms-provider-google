@@ -34,7 +34,8 @@ use oms_provider_google::{
     ParseContext, RetryPolicy, StreamHealEvent, ThinkingLoopEvent, clamp_gemini_thinking_budget,
     effective_cache_retention, effective_service_tier,
     encode_generate_content_request_with_options, encode_service_tier, google_thinking_spec,
-    map_effort_to_google_thinking_level, parse_generate_content_stream,
+    map_effort_to_google_thinking_level, parse_generate_content_body,
+    parse_generate_content_body_with_guards, parse_generate_content_stream,
     parse_generate_content_stream_with_guards, parse_google_duration_ms,
     parse_google_per_user_quota_json, parse_google_quota_error_body,
     parse_google_quota_summary_json, parse_google_rate_limit_headers, parse_iso8601_utc_unix_ms,
@@ -1923,7 +1924,7 @@ async fn provider_passively_captures_rate_limit_and_quota_failure_snapshots_for_
 }
 
 // ============================================================================
-// 5. Verifier Remediation Regressions (Flush Boundaries, Signatures, Quota, Fences)
+// 5. Flush Boundaries, Signature Isolation, Quota Merging, and Fence Resets
 // ============================================================================
 
 #[tokio::test]
@@ -3555,8 +3556,8 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
 
     // 1. Unclosed Markdown code fence in part 0 must NOT bypass healing of <think>, Harmony
     //    control tokens, or DSML envelopes in part 1 (directly adjacent, across functionCall,
-    //    across native thought: true, across conflicting thoughtSignature, or across an unsigned
-    //    part following a signed text part).
+    //    across native thought: true, across conflicting thoughtSignature, or across a distinct
+    //    unsigned part following a signed text part).
     let leaked_payloads: &[(&str, &str, Option<&str>, &str)] = &[
         (
             "think_tag",
@@ -3634,8 +3635,8 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         );
     }
 
-    // Across functionCall, native thought: true, conflicting thoughtSignature, and unsigned chunk
-    // after signed unclosed fence.
+    // Across functionCall, native thought: true, conflicting thoughtSignature, and distinct
+    // unsigned part (`part_idx == 1`) after a signed unclosed fence.
     let sse_across_call = format!(
         "data: {}\n\n",
         json!({
@@ -3727,11 +3728,8 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
             ),
         ),
         (
-            "unsigned_after_signed",
-            concat!(
-                "data: {\"responseId\":\"gem_fence_sig_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```rust\\nlet sample = 1;\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-                "data: {\"responseId\":\"gem_fence_sig_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|start|>assistant<|channel|>final<|message|>After conflict\"}]},\"finishReason\":\"STOP\"}]}\n\n"
-            ),
+            "distinct_unsigned_part_after_signed",
+            "data: {\"responseId\":\"gem_fence_sig_unsigned\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```rust\\nlet sample = 1;\",\"thoughtSignature\":\"SIG_1\"},{\"text\":\"<|start|>assistant<|channel|>final<|message|>After conflict\"}]},\"finishReason\":\"STOP\"}]}\n\n",
         ),
     ] {
         let (tx, _rx) = mpsc::channel(32);
@@ -4197,6 +4195,968 @@ async fn deferred_thought_signature_waits_through_open_thinking_and_non_prose_he
         replay_encoded_model_parts(&config, &res_conflict, &conflict_store),
         vec![
             json!({ "text": "", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "Other", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_signature_isolation() {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"unsigned-continuation-healer-state"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. Signed visible text opening `<think>` followed by an unsigned continuation chunk must NOT
+    //    flush/reset `StreamMarkupHealer` or leak reasoning into `TextDelta` / `ContentBlock::Text`.
+    let sse_split_think_open = concat!(
+        "data: {\"responseId\":\"gem_cont_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <think>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PRIVATE THOUGHT</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_think = InMemoryReplayPayloadStore::new();
+    let (tx, rx) = mpsc::channel(32);
+    let res_think = parse_generate_content_stream(
+        sse_split_think_open.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_think),
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_think = drain_events(rx).await;
+    let streamed_text_think: String = events_think
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text_think, "Intro Answer");
+    assert!(!streamed_text_think.contains("PRIVATE THOUGHT"));
+    assert_eq!(
+        res_think.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Intro ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "PRIVATE THOUGHT".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Answer".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_think, &store_think),
+        vec![
+            json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "Answer" }),
+        ]
+    );
+
+    // 2. Signed visible text ending on split `<th` prefix followed by unsigned `ink>PRIVATE</think>Answer`.
+    let sse_split_think_prefix = concat!(
+        "data: {\"responseId\":\"gem_cont_prefix\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <th\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_prefix\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ink>PRIVATE</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_prefix = InMemoryReplayPayloadStore::new();
+    let (tx, rx) = mpsc::channel(32);
+    let res_prefix = parse_generate_content_stream(
+        sse_split_think_prefix.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_prefix),
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_prefix = drain_events(rx).await;
+    let streamed_text_prefix: String = events_prefix
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text_prefix, "Intro Answer");
+    assert_eq!(
+        res_prefix.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Intro ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "PRIVATE".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Answer".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_prefix, &store_prefix),
+        vec![
+            json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "Answer" }),
+        ]
+    );
+
+    // 3. Signed visible text entering Harmony tool body followed by unsigned continuation closing `<|end|>`.
+    let sse_split_harmony_tool = concat!(
+        "data: {\"responseId\":\"gem_cont_harmony\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <|channel|>commentary to=functions.read<|message|>{\\\"p\\\":\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_harmony\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"1}<|end|>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_harmony = InMemoryReplayPayloadStore::new();
+    let (tx, rx) = mpsc::channel(32);
+    let res_harmony = parse_generate_content_stream(
+        sse_split_harmony_tool.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_harmony),
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_harmony = drain_events(rx).await;
+    let streamed_text_harmony: String = events_harmony
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text_harmony, "Intro Answer");
+    assert_eq!(
+        res_harmony.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Intro ".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "Answer".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_harmony, &store_harmony),
+        vec![
+            json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "Answer" }),
+        ]
+    );
+
+    // 4. Signed visible text entering a DSML envelope followed by unsigned closing continuation.
+    let sse_split_dsml = concat!(
+        "data: {\"responseId\":\"gem_cont_dsml\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <｜DSML｜function_calls><｜DSML｜invoke name=\\\"read\\\">\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_dsml\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"payload</｜DSML｜function_calls>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_dsml = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_dsml = parse_generate_content_stream(
+        sse_split_dsml.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_dsml),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_dsml.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Intro ".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "Answer".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_dsml, &store_dsml),
+        vec![
+            json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "Answer" }),
+        ]
+    );
+
+    // 5. Signed visible text opening a fenced code block followed by unsigned `<think>literal</think>\n``` `
+    //    must keep the fenced code block intact without routing literal XML into `Reasoning`,
+    //    must suppress Harmony leak false positives inside the fence, and must isolate `SIG_1`.
+    let sse_split_fence = concat!(
+        "data: {\"responseId\":\"gem_cont_fence\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```xml\\n\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_fence\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<think>literal example</think>\\n<|start|>assistant\\n```\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let fence_leaks = Arc::new(Mutex::new(Vec::<HarmonyLeakDetection>::new()));
+    let fence_leaks_writer = Arc::clone(&fence_leaks);
+    let store_fence = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_fence = parse_generate_content_stream_with_guards(
+        sse_split_fence.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_fence),
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
+            fence_leaks_writer.lock().unwrap().push(leak.clone());
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fence_leaks.lock().unwrap().is_empty(),
+        "Harmony tokens inside a signed-opened fenced code block must not trigger leak hooks"
+    );
+    assert_eq!(
+        res_fence.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "```xml\n".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "<think>literal example</think>\n<|start|>assistant\n```".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_fence, &store_fence),
+        vec![
+            json!({ "text": "```xml\n", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<think>literal example</think>\n<|start|>assistant\n```" }),
+        ]
+    );
+
+    // 6. Signed visible text opening an inline code span followed by unsigned closing continuation.
+    let sse_split_inline = concat!(
+        "data: {\"responseId\":\"gem_cont_inline\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Use `<think>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_inline\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"literal</think>` here.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_inline = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_inline = parse_generate_content_stream(
+        sse_split_inline.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_inline),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_inline.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Use `<think>".to_owned(),
+            },
+            ContentBlock::Text {
+                text: "literal</think>` here.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_inline, &store_inline),
+        vec![
+            json!({ "text": "Use `<think>", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "literal</think>` here." }),
+        ]
+    );
+
+    // 7. Unsigned held-back lookahead chunk after signed text must NOT coalesce into `SIG_1` at EOF,
+    //    and must coalesce cleanly with a subsequent `SIG_2` continuation.
+    let sse_unsigned_buf_eof = concat!(
+        "data: {\"responseId\":\"gem_cont_buf_eof\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Signed\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_buf_eof\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<t\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_buf_eof = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_buf_eof = parse_generate_content_stream(
+        sse_unsigned_buf_eof.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_buf_eof),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_buf_eof, &store_buf_eof),
+        vec![
+            json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<t" }),
+        ]
+    );
+
+    let sse_unsigned_buf_then_sig2 = concat!(
+        "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Signed\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"est\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_buf_sig2 = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_buf_sig2 = parse_generate_content_stream(
+        sse_unsigned_buf_then_sig2.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_buf_sig2),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_buf_sig2, &store_buf_sig2),
+        vec![
+            json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<test", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // 8. End-to-end through `GoogleGeminiProvider::stream_turn` with default guards.
+    let broker = Arc::new(ChunkedStreamBroker::new(vec![Ok(sse_stream_from_chunks(
+        vec![
+            b"data: {\"responseId\":\"gem_provider_cont\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <think>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n".to_vec(),
+            b"data: {\"responseId\":\"gem_provider_cont\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PRIVATE THOUGHT</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec(),
+        ],
+    ))]));
+    let provider = GoogleGeminiProvider::new(config, broker).unwrap();
+    let (tx, rx) = mpsc::channel(32);
+    let provider_res = provider
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "hello"), tx)
+        .await
+        .unwrap();
+    let provider_events = drain_events(rx).await;
+    let provider_text: String = provider_events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(provider_text, "Intro Answer");
+    assert_eq!(
+        provider_res.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Intro ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "PRIVATE THOUGHT".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Answer".to_owned(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop_abort() {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"safety-isolation-before-guards"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+    let cyclic_reasoning = "Checking the exact same constraint again. ".repeat(12);
+
+    let assert_no_content_deltas = |events: &[ProviderEvent], label: &str| {
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+                    | ProviderEvent::ToolCallProposed(_)
+            )),
+            "isolated response `{label}` must emit zero content or tool deltas; got {events:?}"
+        );
+    };
+
+    // 1. Non-streaming JSON single object with held-back healer bytes and safety/refusal finishReason.
+    for (reason, expected_finish) in [
+        ("SAFETY", ProviderFinishReason::ContentFilter),
+        ("RECITATION", ProviderFinishReason::ContentFilter),
+        ("PROHIBITED_CONTENT", ProviderFinishReason::ContentFilter),
+        ("MALFORMED_FUNCTION_CALL", ProviderFinishReason::Error),
+    ] {
+        let body = json!({
+            "responseId": format!("gem_json_iso_{reason}"),
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<th" }] },
+                "finishReason": reason
+            }],
+            "usageMetadata": { "promptTokenCount": 40, "candidatesTokenCount": 3, "totalTokenCount": 43 }
+        });
+        let (tx, rx) = mpsc::channel(32);
+        let res = parse_generate_content_body(
+            &serde_json::to_vec(&body).unwrap(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let events = drain_events(rx).await;
+        assert_eq!(res.finish_reason, expected_finish, "{reason}");
+        assert!(res.assistant_content.is_empty(), "{reason}");
+        assert_no_content_deltas(&events, reason);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == reason
+        )));
+    }
+
+    // 2. Non-streaming JSON object with cyclic thinking loop + SAFETY finishReason must isolate
+    //    instead of aborting with `ThinkingLoopDetected` or invoking `on_thinking_loop`.
+    let loop_hits = Arc::new(Mutex::new(Vec::<ThinkingLoopEvent>::new()));
+    let loop_hits_writer = Arc::clone(&loop_hits);
+    let safety_loop_json = json!({
+        "responseId": "gem_json_safety_loop",
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    { "thought": true, "text": cyclic_reasoning },
+                    { "text": "<th" }
+                ]
+            },
+            "finishReason": "SAFETY"
+        }]
+    });
+    let (tx, rx) = mpsc::channel(32);
+    let res_loop_json = parse_generate_content_body_with_guards(
+        &serde_json::to_vec(&safety_loop_json).unwrap(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::new().with_on_thinking_loop(Arc::new(move |event| {
+            loop_hits_writer.lock().unwrap().push(*event);
+        })),
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_loop_json = drain_events(rx).await;
+    assert_eq!(
+        res_loop_json.finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert_eq!(res_loop_json.assistant_content, [] as [ContentBlock; 0]);
+    assert!(loop_hits.lock().unwrap().is_empty());
+    assert_no_content_deltas(&events_loop_json, "json_safety_loop");
+    assert!(events_loop_json.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == "SAFETY"
+    )));
+
+    // 3. Non-streaming JSON array where chunk 0 carries visible text + cyclic reasoning and chunk 1
+    //    carries `finishReason: "SAFETY"` (or `promptFeedback.blockReason`) must emit zero deltas
+    //    and isolate cleanly without triggering `ThinkingLoopDetected`.
+    let multi_chunk_safety_array = json!([
+        {
+            "responseId": "gem_arr_safety",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": cyclic_reasoning },
+                        { "text": "Unsafe partial text" }
+                    ]
+                }
+            }]
+        },
+        {
+            "responseId": "gem_arr_safety",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "<th" }] },
+                "finishReason": "SAFETY"
+            }],
+            "usageMetadata": { "promptTokenCount": 55, "candidatesTokenCount": 12, "totalTokenCount": 67 }
+        }
+    ]);
+    let (tx, rx) = mpsc::channel(32);
+    let res_arr = parse_generate_content_body(
+        &serde_json::to_vec(&multi_chunk_safety_array).unwrap(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_arr = drain_events(rx).await;
+    assert_eq!(res_arr.finish_reason, ProviderFinishReason::ContentFilter);
+    assert_eq!(res_arr.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(res_arr.usage.input_tokens, 55);
+    assert_no_content_deltas(&events_arr, "json_array_safety");
+    assert!(events_arr.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == "SAFETY"
+    )));
+
+    // 4. Non-streaming JSON object with `promptFeedback.blockReason` alongside candidate parts.
+    let prompt_block_with_parts = json!({
+        "responseId": "gem_pf_parts",
+        "promptFeedback": {
+            "blockReason": "PROHIBITED_CONTENT",
+            "blockReasonMessage": "Blocked by policy"
+        },
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    { "thought": true, "text": cyclic_reasoning },
+                    { "text": "<th" }
+                ]
+            }
+        }]
+    });
+    let (tx, rx) = mpsc::channel(32);
+    let res_pf = parse_generate_content_body(
+        &serde_json::to_vec(&prompt_block_with_parts).unwrap(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_pf = drain_events(rx).await;
+    assert_eq!(res_pf.finish_reason, ProviderFinishReason::ContentFilter);
+    assert_eq!(res_pf.assistant_content, [] as [ContentBlock; 0]);
+    assert_no_content_deltas(&events_pf, "json_prompt_block_parts");
+    assert!(events_pf.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic {
+            message,
+            provider_code: Some(code),
+        } if code == "PROHIBITED_CONTENT" && message.contains("Blocked by policy")
+    )));
+
+    // 5. SSE single frame with held-back `"<th"` + cyclic reasoning and `finishReason: "SAFETY"`.
+    let sse_single_safety = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_sse_single_safety",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": cyclic_reasoning },
+                        { "text": "<th" }
+                    ]
+                },
+                "finishReason": "SAFETY"
+            }]
+        })
+    );
+    let (tx, rx) = mpsc::channel(32);
+    let res_sse_single = parse_generate_content_stream(
+        sse_single_safety.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_sse_single = drain_events(rx).await;
+    assert_eq!(
+        res_sse_single.finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert_eq!(res_sse_single.assistant_content, [] as [ContentBlock; 0]);
+    assert_no_content_deltas(&events_sse_single, "sse_single_safety");
+    assert!(events_sse_single.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == "SAFETY"
+    )));
+
+    // 6. SSE multi-frame: frame 1 buffers `"<th"` in `StreamMarkupHealer`, frame 2 finishes with
+    //    `SAFETY` (or `promptFeedback.blockReason`); `finish_pending` must skip flushing `"<th"`.
+    for (label, frame2, expected_code) in [
+        (
+            "sse_multi_safety",
+            json!({
+                "responseId": "gem_sse_multi_safety",
+                "candidates": [{ "content": { "role": "model", "parts": [] }, "finishReason": "SAFETY" }]
+            }),
+            "SAFETY",
+        ),
+        (
+            "sse_multi_prompt_block",
+            json!({
+                "responseId": "gem_sse_multi_pf",
+                "promptFeedback": { "blockReason": "SAFETY" }
+            }),
+            "SAFETY",
+        ),
+    ] {
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({
+                "responseId": format!("gem_{label}"),
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": "<th" }] }
+                }]
+            }),
+            frame2
+        );
+        let (tx, rx) = mpsc::channel(32);
+        let res = parse_generate_content_stream(
+            sse.as_bytes(),
+            &ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let events = drain_events(rx).await;
+        assert_eq!(
+            res.finish_reason,
+            ProviderFinishReason::ContentFilter,
+            "{label}"
+        );
+        assert!(res.assistant_content.is_empty(), "{label}");
+        assert_no_content_deltas(&events, label);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == expected_code
+        )));
+    }
+
+    // 7. SSE multi-frame where frame 1 streams cyclic reasoning that only `ThinkingLoopDetector::flush()`
+    //    detects at EOF (stride larger than payload) and frame 2 ends with `SAFETY`: `finish_pending`
+    //    must skip `ThinkingLoopDetector::flush()` and return isolated `ContentFilter`.
+    let eof_loop_guards = GoogleStreamGuardsConfig::new().with_thinking_loop(Some(
+        ThinkingLoopConfig::new()
+            .with_semantic_heuristics(false)
+            .with_exact_check_stride_bytes(4_096),
+    ));
+    let eof_cycle_text = "Stuck repeating the same verification step. ".repeat(6);
+    // Sanity check: under `finishReason: "STOP"`, the exact same stream aborts at EOF flush.
+    let sse_eof_loop_stop = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "responseId": "gem_eof_loop_stop",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "thought": true, "text": eof_cycle_text }] }
+            }]
+        }),
+        json!({
+            "responseId": "gem_eof_loop_stop",
+            "candidates": [{ "content": { "role": "model", "parts": [] }, "finishReason": "STOP" }]
+        })
+    );
+    let (tx, _rx) = mpsc::channel(32);
+    let stop_err = parse_generate_content_stream_with_guards(
+        sse_eof_loop_stop.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        eof_loop_guards,
+        GoogleStreamHooks::default(),
+        &tx,
+    )
+    .await
+    .expect_err("STOP stream must still abort on ThinkingLoopDetector::flush()");
+    assert!(matches!(stop_err, GoogleError::ThinkingLoopDetected { .. }));
+
+    // Under `finishReason: "SAFETY"`, `finish_pending` isolates instead of aborting on EOF flush.
+    let sse_eof_loop_safety = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "responseId": "gem_eof_loop_safety",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "thought": true, "text": eof_cycle_text }] }
+            }]
+        }),
+        json!({
+            "responseId": "gem_eof_loop_safety",
+            "candidates": [{ "content": { "role": "model", "parts": [] }, "finishReason": "SAFETY" }]
+        })
+    );
+    let (tx, rx) = mpsc::channel(32);
+    let res_eof_safety = parse_generate_content_stream_with_guards(
+        sse_eof_loop_safety.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        eof_loop_guards,
+        GoogleStreamHooks::default(),
+        &tx,
+    )
+    .await
+    .unwrap();
+    drop(tx);
+    let events_eof_safety = drain_events(rx).await;
+    assert_eq!(
+        res_eof_safety.finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert_eq!(res_eof_safety.assistant_content, [] as [ContentBlock; 0]);
+    assert!(events_eof_safety.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RefusalDiagnostic { provider_code: Some(code), .. } if code == "SAFETY"
+    )));
+
+    // 8. End-to-end provider JSON body fallback with held-back `"<th"` + `SAFETY` emits zero deltas.
+    let provider_broker = Arc::new(QueuedHttpBroker::new(vec![Ok(HttpBrokerResponse {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+        body: serde_json::to_vec(&safety_loop_json).unwrap(),
+        final_url: format!(
+            "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ),
+        redirect_count: 0,
+    })]));
+    let provider = GoogleGeminiProvider::new(config, provider_broker).unwrap();
+    let (tx, rx) = mpsc::channel(32);
+    let provider_res = provider
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "test"), tx)
+        .await
+        .unwrap();
+    let provider_events = drain_events(rx).await;
+    assert_eq!(
+        provider_res.finish_reason,
+        ProviderFinishReason::ContentFilter
+    );
+    assert_eq!(provider_res.assistant_content, [] as [ContentBlock; 0]);
+    assert_no_content_deltas(&provider_events, "provider_json_safety_loop");
+}
+
+#[tokio::test]
+async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_signed_continuation()
+ {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"clear-stale-active-sig"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. Signed chunk ending inside `<think>` -> unsigned chunk closing `</think>After ` ->
+    //    signed chunk `"end"` (`SIG_2`) must coalesce into `Text("After end", Some("SIG_2"))`.
+    let sse_think_to_sig2 = concat!(
+        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"</think>After \"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"end\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_think = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_think = parse_generate_content_stream(
+        sse_think_to_sig2.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_think),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_think.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Before ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "After end".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_think, &store_think),
+        vec![
+            json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "After end", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // 2. Closing `</think>` followed immediately by buffered lookahead `"<t"`, then signed `"est"` (`SIG_2`).
+    let sse_think_to_buffered_sig2 = concat!(
+        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"</think><t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"est\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_buf = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_buf = parse_generate_content_stream(
+        sse_think_to_buffered_sig2.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_buf),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_buf.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Before ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "<test".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_buf, &store_buf),
+        vec![
+            json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "<test", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // 3. Harmony analysis thinking -> unsigned final text -> `SIG_2` continuation.
+    let sse_harmony_to_sig2 = concat!(
+        "data: {\"responseId\":\"gem_stale_harmony\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <|channel|>analysis<|message|>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_harmony\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|end|><|start|>assistant<|channel|>final<|message|>After \"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_harmony\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"end\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_harmony = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_harmony = parse_generate_content_stream(
+        sse_harmony_to_sig2.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_harmony),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_harmony.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Before ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "After end".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_harmony, &store_harmony),
+        vec![
+            json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "After end", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // 4. Fenced ```thinking -> unsigned text -> `SIG_2` continuation.
+    let sse_fenced_to_sig2 = concat!(
+        "data: {\"responseId\":\"gem_stale_fenced\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before\\n```thinking\\nsecret\\n\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_fenced\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```\\nAfter \"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_fenced\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"end\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_fenced = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_fenced = parse_generate_content_stream(
+        sse_fenced_to_sig2.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_fenced),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_fenced.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Before\n".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret\n".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "\nAfter end".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_fenced, &store_fenced),
+        vec![
+            json!({ "text": "Before\n", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "\nAfter end", "thoughtSignature": "SIG_2" }),
+        ]
+    );
+
+    // 5. Negative control: when `<think>` was NOT closed before `SIG_2` arrives, `SIG_2` still
+    //    conflicts with `SIG_1` and flushes `<think>` so `"Other"` stays visible under `SIG_2`.
+    let sse_unclosed_conflict = concat!(
+        "data: {\"responseId\":\"gem_stale_unclosed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_unclosed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Other\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_unclosed = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_unclosed = parse_generate_content_stream(
+        sse_unclosed_conflict.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_unclosed),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_unclosed.assistant_content,
+        vec![
+            ContentBlock::Text {
+                text: "Before ".to_owned(),
+            },
+            ContentBlock::Reasoning {
+                text: "secret".to_owned(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "Other".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_unclosed, &store_unclosed),
+        vec![
+            json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
             json!({ "text": "Other", "thoughtSignature": "SIG_2" }),
         ]
     );
