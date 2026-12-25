@@ -513,6 +513,14 @@ impl StreamGuardState {
         self.healer.as_ref().is_some_and(healer_has_pending_state)
     }
 
+    /// Whether the active [`StreamMarkupHealer`] holds buffered lookahead bytes outside suppressed
+    /// non-prose states that would flush as visible `text_delta`.
+    pub(super) fn has_visible_holdback(&self) -> bool {
+        self.healer
+            .as_ref()
+            .is_some_and(healer_has_visible_holdback)
+    }
+
     /// Reset the rolling Harmony scanner for reasoning deltas at non-coalescing thought part
     /// boundaries so unclosed fences or partial token prefixes do not cross distinct parts.
     pub(super) fn reset_thinking_harmony_scanner(&mut self) {
@@ -637,6 +645,17 @@ fn healer_has_pending_state(healer: &StreamMarkupHealer) -> bool {
         || probed.stripped_tokens > 0
         || !probed.thinking_delta.is_empty()
         || probe.buffered_len() > 0
+}
+
+fn healer_has_visible_holdback(healer: &StreamMarkupHealer) -> bool {
+    if healer.in_thinking() {
+        return false;
+    }
+    if healer.buffered_len() == 0 && !healer_has_pending_state(healer) {
+        return false;
+    }
+    let mut probe = healer.clone();
+    !probe.flush().text_delta.is_empty()
 }
 
 fn sanitize_json_strings_recursive(value: &mut Value, depth: usize, stripped_count: &mut usize) {

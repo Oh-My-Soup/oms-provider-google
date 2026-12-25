@@ -3000,7 +3000,8 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     );
 
     // Across streaming chunks when a trailing empty text carrier supplies SIG_2 while the second
-    // part still has held-back healer bytes: SIG_2 binds to "<t", not to the unsigned first part.
+    // part still has held-back healer bytes: "<t" flushes unsigned and SIG_2 replays verbatim on
+    // its own empty carrier after "<t", never bleeding onto the unsigned first part or "<t".
     let sse_cross_chunk_empty_sig = concat!(
         "data: {\"responseId\":\"gem_cross_empty_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Unsigned\"},{\"text\":\"<t\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_cross_empty_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
@@ -3020,7 +3021,8 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
         replay_encoded_model_parts(&config, &res_cross_empty, &store_cross_empty),
         vec![
             json!({ "text": "Unsigned" }),
-            json!({ "text": "<t", "thoughtSignature": "SIG_2" }),
+            json!({ "text": "<t" }),
+            json!({ "text": "", "thoughtSignature": "SIG_2" }),
         ]
     );
 }
@@ -5235,6 +5237,114 @@ async fn redacted_segmented_text_preserves_call_signature_index_and_unsigned_loo
         vec![
             json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
             json!({ "text": "<t" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn empty_signed_carriers_during_visible_holdback_preserve_exact_signature_boundaries() {
+    let config = base_config("gemini-2.5-pro");
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"empty-carrier-visible-holdback"),
+        compatibility_key: config.compatibility_key(),
+        now_unix_ms: 1_767_225_600_000,
+    };
+
+    // 1. Gemini 3 trailing empty signed carrier after unsigned visible holdback keeps the
+    //    holdback unsigned and replays the empty carrier verbatim after it.
+    let sse_trailing = concat!(
+        "data: {\"responseId\":\"gem_hold_trail\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible <thi\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_hold_trail\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_HOLD_TRAIL\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_trailing = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_trailing = parse_generate_content_stream(
+        sse_trailing.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_trailing),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_trailing.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible <thi".to_owned(),
+        }]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_trailing, &store_trailing),
+        vec![
+            json!({ "text": "Visible <thi" }),
+            json!({ "text": "", "thoughtSignature": "SIG_HOLD_TRAIL" }),
+        ]
+    );
+
+    // 2. Mid-stream empty signed carrier followed by an unsigned continuation releasing holdback
+    //    never staples `SIG_MID` onto the unsigned `"<thix"` text.
+    let sse_mid = concat!(
+        "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible <thi\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_MID\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_mid = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_mid = parse_generate_content_stream(
+        sse_mid.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_mid),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_mid.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible <thix".to_owned(),
+        }]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_mid, &store_mid),
+        vec![
+            json!({ "text": "Visible " }),
+            json!({ "text": "", "thoughtSignature": "SIG_MID" }),
+            json!({ "text": "<thix" }),
+        ]
+    );
+
+    // 3. Signed visible holdback followed by a same-signature empty carrier preserves
+    //    `healer_tail_ownership` so `"<"` extends `"Intro "` under `SIG_1` and the separate
+    //    empty carrier replays verbatim afterward.
+    let sse_same_sig = concat!(
+        "data: {\"responseId\":\"gem_hold_same_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_hold_same_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_1\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let store_same_sig = InMemoryReplayPayloadStore::new();
+    let (tx, _rx) = mpsc::channel(32);
+    let res_same_sig = parse_generate_content_stream(
+        sse_same_sig.as_bytes(),
+        &ctx,
+        &LogicalCallIdAllocator::default(),
+        Some(&store_same_sig),
+        &tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res_same_sig.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Intro <".to_owned(),
+        }]
+    );
+    assert_eq!(
+        replay_encoded_model_parts(&config, &res_same_sig, &store_same_sig),
+        vec![
+            json!({ "text": "Intro <", "thoughtSignature": "SIG_1" }),
+            json!({ "text": "", "thoughtSignature": "SIG_1" }),
         ]
     );
 }
