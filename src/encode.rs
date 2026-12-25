@@ -25,11 +25,12 @@ pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{GoogleGeminiConfig, PROVIDER_MODULE_ID},
+    config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
     replay::{
         GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-        GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, load_verified_payload,
+        GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment, ReplayPayloadStore,
+        load_verified_payload,
     },
 };
 
@@ -267,8 +268,11 @@ pub fn encode_generate_content_request_with_options(
 ) -> Result<EncodedGenerateContentRequest, GoogleError> {
     config.validate()?;
 
+    if !plan.model.trim().is_empty() {
+        let _ = validate_model_id(&plan.model)?;
+    }
     let model = effective_model(config, plan);
-    let endpoint_url = config.endpoint_url_for_model(model);
+    let endpoint_url = config.try_endpoint_url_for_model(model)?;
     let compat_key = config.compatibility_key_for_model(model);
     let covered_entries: Vec<u64> = plan
         .messages
@@ -531,8 +535,9 @@ fn user_text(text: &str) -> Value {
 
 /// Parts of a model turn in the order in which the model wrote them.
 ///
-/// The position in a signed record counts the parts that are sent back: all signed parts, and
-/// text and calls without a signature. The other parts come from the history.
+/// The position in a signed record counts the logical items that are sent back: all signed items,
+/// and text and calls without a signature. Segmented records expand back into their verbatim wire
+/// pieces while advancing the logical index by one.
 fn encode_model_parts(
     msg: &CanonicalMessage,
     signed_records: &[GoogleSignedPartRecord],
@@ -542,6 +547,7 @@ fn encode_model_parts(
     let mut signed = signed.into_iter().peekable();
 
     let mut parts: Vec<Value> = Vec::new();
+    let mut logical_index = 0usize;
     for block in &msg.content {
         let mut part = match block {
             ContentBlock::Text { text } if !text.is_empty() => json!({ "text": text }),
@@ -569,27 +575,33 @@ fn encode_model_parts(
         };
 
         while let Some(record) =
-            signed.next_if(|record| record.part_index <= parts.len() && is_whole_part(record))
+            signed.next_if(|record| record.part_index <= logical_index && is_whole_part(record))
         {
-            parts.push(signed_part(record));
+            push_signed_parts(&mut parts, record);
+            logical_index += 1;
         }
-        if let Some(record) = signed.next_if(|record| record.part_index == parts.len()) {
-            if signs_block(record, block) {
+
+        let signature = signed
+            .next_if(|record| record.part_index == logical_index)
+            .filter(|record| signs_block(record, block));
+        match signature {
+            Some(record) if !record.segments.is_empty() => push_signed_parts(&mut parts, record),
+            Some(record) => {
                 if let Some(fields) = part.as_object_mut() {
                     fields.insert(
                         "thoughtSignature".to_owned(),
                         Value::String(record.thought_signature.clone()),
                     );
                 }
+                parts.push(part);
             }
+            None => parts.push(part),
         }
-        parts.push(part);
+        logical_index += 1;
     }
-    parts.extend(
-        signed
-            .filter(|record| is_whole_part(record))
-            .map(signed_part),
-    );
+    for record in signed.filter(|record| is_whole_part(record)) {
+        push_signed_parts(&mut parts, record);
+    }
     Ok(parts)
 }
 
@@ -597,26 +609,73 @@ fn encode_model_parts(
 fn is_whole_part(record: &GoogleSignedPartRecord) -> bool {
     match record.kind {
         GoogleSignedPartKind::Thought => true,
-        GoogleSignedPartKind::Text => record.text.as_deref().is_none_or(str::is_empty),
+        GoogleSignedPartKind::Text => {
+            if record.segments.is_empty() {
+                record.text.as_deref().is_none_or(str::is_empty)
+            } else {
+                record
+                    .segments
+                    .iter()
+                    .all(|segment| segment.text.is_empty())
+            }
+        }
         GoogleSignedPartKind::FunctionCall => false,
     }
 }
 
-fn signed_part(record: &GoogleSignedPartRecord) -> Value {
-    let text = record.text.as_deref().unwrap_or_default();
-    let signature = &record.thought_signature;
-    if record.kind == GoogleSignedPartKind::Thought {
-        json!({ "thought": true, "text": text, "thoughtSignature": signature })
+fn push_signed_parts(parts: &mut Vec<Value>, record: &GoogleSignedPartRecord) {
+    if record.segments.is_empty() {
+        let text = record.text.as_deref().unwrap_or_default();
+        parts.push(wire_part(
+            record.kind,
+            text,
+            Some(&record.thought_signature),
+        ));
     } else {
-        json!({ "text": text, "thoughtSignature": signature })
+        for segment in &record.segments {
+            parts.push(wire_part(
+                record.kind,
+                &segment.text,
+                segment.thought_signature.as_deref(),
+            ));
+        }
     }
 }
 
-/// Whether the signature in `record` was made for `block`.
+fn wire_part(kind: GoogleSignedPartKind, text: &str, signature: Option<&str>) -> Value {
+    let mut part = Map::new();
+    if kind == GoogleSignedPartKind::Thought {
+        part.insert("thought".to_owned(), Value::Bool(true));
+    }
+    part.insert("text".to_owned(), Value::String(text.to_owned()));
+    if let Some(sig) = signature {
+        part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
+    }
+    Value::Object(part)
+}
+
+fn segments_match_text(segments: &[GoogleSignedSegment], expected: &str) -> bool {
+    let mut rest = expected;
+    for segment in segments {
+        let Some(next) = rest.strip_prefix(segment.text.as_str()) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.is_empty()
+}
+
+/// Whether the signature record was made for `block`.
 fn signs_block(record: &GoogleSignedPartRecord, block: &ContentBlock) -> bool {
     match block {
         ContentBlock::Text { text } => {
-            record.kind == GoogleSignedPartKind::Text && record.text.as_deref() == Some(text)
+            record.kind == GoogleSignedPartKind::Text
+                && if record.segments.is_empty() {
+                    record.text.as_deref() == Some(text)
+                } else {
+                    record.text.as_deref().is_none_or(|full| full == text)
+                        && segments_match_text(&record.segments, text)
+                }
         }
         ContentBlock::ToolCall(_) => record.kind == GoogleSignedPartKind::FunctionCall,
         _ => false,
