@@ -6,6 +6,7 @@ use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
     ReplayDigestMismatch, UnresolvedContribution,
+    thinking_loop::{ThinkingLoopDetection, ThinkingLoopKind},
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -79,6 +80,14 @@ pub enum GoogleError {
     #[error("malformed Google Gemini payload: {0}")]
     MalformedResponse(String),
 
+    /// Streaming thinking-loop detector interrupted a degenerate reasoning loop (`P1-04`).
+    #[error("Google Gemini thinking loop detected ({kind:?}): {detection}")]
+    ThinkingLoopDetected {
+        detection: ThinkingLoopDetection,
+        kind: Option<ThinkingLoopKind>,
+        loop_start_byte: usize,
+    },
+
     /// Verbatim `thoughtSignature` or correlation replay payload failed digest verification.
     #[error("replay payload integrity error: {0}")]
     ReplayIntegrityError(String),
@@ -112,6 +121,12 @@ impl GoogleError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Returns `true` if this error was caused by [`oms_provider_support::thinking_loop::ThinkingLoopDetector`]
+    /// interrupting a degenerate reasoning loop (`P1-04`).
+    pub const fn is_thinking_loop_detected(&self) -> bool {
+        matches!(self, Self::ThinkingLoopDetected { .. })
     }
 }
 

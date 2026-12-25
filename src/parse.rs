@@ -1,35 +1,40 @@
 //! Google Gemini `streamGenerateContent?alt=sse` SSE & JSON parser, verbatim
-//! `thoughtSignature` capture, safety/recitation isolation, usage accounting, and
+//! `thoughtSignature` capture, stream markup healing (`StreamMarkupHealer`), thinking-loop
+//! detection (`ThinkingLoopDetector`), safety/recitation isolation, usage accounting, and
 //! RFC-0001 B4 native function-call correlation validation.
 
-use std::collections::HashMap;
+mod finalize;
+mod guards;
+mod stream;
 
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
-    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId,
+    ContentDigest, LogicalCallId, ProviderEvent, ProviderTurnResult, ReplayCompatibilityKey,
+    TokenUsage, TurnId,
 };
-use oms_provider_support::scrub_error_label;
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::{
-    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{ERROR_FORMAT, GoogleError, MalformedCorrelationKind},
-    replay::{
-        GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-        GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, store_verified_payload,
+pub(crate) use self::stream::GenerateContentStreamParser;
+use self::{
+    finalize::{parse_usage_metadata, prepare_turn_finalization},
+    guards::{HealedEmitOrder, StreamGuardState},
+};
+pub use self::{
+    guards::{
+        GoogleStreamGuardsConfig, GoogleStreamHooks, HarmonyLeakHook, StreamHealEvent,
+        StreamHealHook, ThinkingLoopEvent, ThinkingLoopHook,
     },
+    stream::{parse_generate_content_stream, parse_generate_content_stream_with_guards},
+};
+use crate::{
+    config::LogicalCallIdAllocator,
+    error::{ERROR_FORMAT, GoogleError},
+    replay::ReplayPayloadStore,
 };
 
-mod stream;
-
-pub(crate) use stream::GenerateContentStreamParser;
-pub use stream::parse_generate_content_stream;
-
-/// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Gemini response parsing.
+/// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s during Gemini
+/// response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseContext {
     pub turn_id: TurnId,
@@ -42,13 +47,13 @@ pub struct ParseContext {
 /// Tracks whether a Gemini `functionCall` omitted `"id"` (positional API version) or
 /// explicitly supplied `"id"` (including empty/whitespace which B4 rejects!).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ExplicitIdField {
+pub(super) enum ExplicitIdField {
     Omitted,
     Explicit(String),
 }
 
 #[derive(Debug, Clone)]
-enum PartState {
+pub(super) enum PartState {
     Thought {
         text: String,
         thought_signature: Option<String>,
@@ -68,22 +73,31 @@ enum PartState {
 }
 
 #[derive(Debug, Default)]
-struct StreamAccumulator {
-    acknowledged: bool,
-    emitted_any_delta: bool,
-    response_id: Option<String>,
-    finish_reason: Option<String>,
-    prompt_block_reason: Option<String>,
-    prompt_block_message: Option<String>,
-    usage: Option<TokenUsage>,
-    parts: Vec<PartState>,
+pub(super) struct StreamAccumulator {
+    pub(super) acknowledged: bool,
+    pub(super) emitted_any_delta: bool,
+    pub(super) response_id: Option<String>,
+    pub(super) finish_reason: Option<String>,
+    pub(super) prompt_block_reason: Option<String>,
+    pub(super) prompt_block_message: Option<String>,
+    pub(super) usage: Option<TokenUsage>,
+    pub(super) parts: Vec<PartState>,
     next_call_ordinal: usize,
-    seen_any_chunk: bool,
+    pub(super) seen_any_chunk: bool,
+    guards: StreamGuardState,
+    pending_text_signature: Option<String>,
 }
 
 impl StreamAccumulator {
+    pub(super) fn with_guards(config: GoogleStreamGuardsConfig, hooks: GoogleStreamHooks) -> Self {
+        Self {
+            guards: StreamGuardState::new(config, hooks),
+            ..Self::default()
+        }
+    }
+
     /// Whether the last chunk of a reply has arrived.
-    const fn has_end_marker(&self) -> bool {
+    pub(super) const fn has_end_marker(&self) -> bool {
         self.finish_reason.is_some() || self.prompt_block_reason.is_some()
     }
 }
@@ -94,7 +108,7 @@ impl StreamAccumulator {
 pub(crate) struct PendingTurnFinalization {
     pub(crate) result: ProviderTurnResult,
     pub(crate) emitted_any_delta: bool,
-    pending_events: Vec<ProviderEvent>,
+    pub(super) pending_events: Vec<ProviderEvent>,
 }
 
 impl PendingTurnFinalization {
@@ -135,7 +149,7 @@ async fn process_sse_data(
 }
 
 /// Parse a non-streaming Gemini JSON response (either a single `GenerateContentResponse`
-/// object or a JSON array of streamed response chunks).
+/// object or a JSON array of streamed response chunks) using default stream guards.
 pub async fn parse_generate_content_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
@@ -143,10 +157,41 @@ pub async fn parse_generate_content_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
-    parse_generate_content_body_pending(json_bytes, ctx, id_alloc, replay_store, event_tx)
-        .await?
-        .commit(event_tx)
-        .await
+    parse_generate_content_body_with_guards(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+/// Parse a non-streaming Gemini JSON response with explicit [`GoogleStreamGuardsConfig`] and
+/// [`GoogleStreamHooks`] (`P1-04`).
+pub async fn parse_generate_content_body_with_guards(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: GoogleStreamGuardsConfig,
+    hooks: GoogleStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, GoogleError> {
+    parse_generate_content_body_pending(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        guards,
+        hooks,
+        event_tx,
+    )
+    .await?
+    .commit(event_tx)
+    .await
 }
 
 pub(crate) async fn parse_generate_content_body_pending(
@@ -154,6 +199,8 @@ pub(crate) async fn parse_generate_content_body_pending(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: GoogleStreamGuardsConfig,
+    hooks: GoogleStreamHooks,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<PendingTurnFinalization, GoogleError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
@@ -167,7 +214,7 @@ pub(crate) async fn parse_generate_content_body_pending(
         GoogleError::MalformedResponse(format!("invalid Gemini JSON response body: {error}"))
     })?;
 
-    let mut acc = StreamAccumulator::default();
+    let mut acc = StreamAccumulator::with_guards(guards, hooks);
     match &payload {
         Value::Object(_) => {
             ingest_chunk(&mut acc, &payload, ctx, id_alloc, event_tx).await?;
@@ -190,6 +237,7 @@ pub(crate) async fn parse_generate_content_body_pending(
         ));
     }
 
+    finish_stream_guards(&mut acc, ctx, event_tx).await?;
     prepare_turn_finalization(acc, ctx, replay_store)
 }
 
@@ -284,9 +332,11 @@ async fn ingest_part(
 
     // 1. `functionCall` part
     if let Some(fc) = part.get("functionCall") {
+        flush_text_healer(acc, ctx, event_tx).await?;
+
         let logical_call_id = id_alloc.allocate()?;
         let call_ordinal = acc.next_call_ordinal;
-        acc.next_call_ordinal += 1;
+        acc.next_call_ordinal = acc.next_call_ordinal.saturating_add(1);
 
         let raw_name = fc
             .get("name")
@@ -302,11 +352,12 @@ async fn ingest_part(
             Some(_) => ExplicitIdField::Explicit(String::new()),
         };
 
-        let arguments_json = fc
+        let mut arguments_json = fc
             .get("args")
             .cloned()
             .filter(|value| !value.is_null())
             .unwrap_or_else(|| json!({}));
+        acc.guards.sanitize_tool_arguments(&mut arguments_json);
 
         if let Ok(args_str) = serde_json::to_string(&arguments_json) {
             if !args_str.is_empty() && args_str != "{}" {
@@ -337,7 +388,11 @@ async fn ingest_part(
     // 2. `thought: true` part (reasoning summary and/or signature-only thought part!)
     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
     if is_thought {
+        flush_text_healer(acc, ctx, event_tx).await?;
+
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
+        acc.guards.observe_reasoning(piece)?;
+
         if !piece.is_empty() {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             send_event(
@@ -350,425 +405,81 @@ async fn ingest_part(
             acc.emitted_any_delta = true;
         }
 
-        // Coalesce consecutive streaming thought deltas into the open Thought part while
-        // retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
-        // within the same chunk or moving signatures across distinct blocks).
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Thought {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
-            );
-
-        if can_coalesce {
-            if let Some(PartState::Thought {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
-            }
-        } else {
-            acc.parts.push(PartState::Thought {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            });
-        }
+        append_thought_part(acc, piece, thought_sig, allow_coalesce);
         return Ok(());
     }
 
-    // 3. Ordinary visible `text` part (may also carry a verbatim `thoughtSignature`).
+    // 3. Ordinary visible `text` part (may carry leaked markup healed by `StreamMarkupHealer`
+    //    and/or a verbatim `thoughtSignature`).
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
-        if !piece.is_empty() {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
-            send_event(
-                event_tx,
-                ProviderEvent::TextDelta {
-                    delta: piece.to_owned(),
-                },
-            )
-            .await?;
-            acc.emitted_any_delta = true;
+        let sig_conflicts = thought_sig.is_some()
+            && acc
+                .pending_text_signature
+                .as_ref()
+                .is_some_and(|existing| Some(existing) != thought_sig.as_ref());
+        if !allow_coalesce || sig_conflicts {
+            flush_text_healer(acc, ctx, event_tx).await?;
         }
 
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Text {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
-            );
-        if can_coalesce {
-            if let Some(PartState::Text {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
+        if piece.is_empty() {
+            if let Some(sig) = thought_sig {
+                append_text_part(acc, "", Some(sig), allow_coalesce);
+            }
+            return Ok(());
+        }
+
+        let guarded = acc.guards.push_text(piece)?;
+        let mut effective_sig = acc.pending_text_signature.take();
+        if let Some(incoming_sig) = thought_sig {
+            effective_sig = Some(incoming_sig);
+        }
+
+        let has_text = !guarded.chunk.text_delta.is_empty();
+        let has_thinking = !guarded.chunk.thinking_delta.is_empty();
+
+        match guarded.order {
+            HealedEmitOrder::TextThenThinking => {
+                if has_text {
+                    emit_text_delta(
+                        acc,
+                        guarded.chunk.text_delta,
+                        effective_sig.take(),
+                        allow_coalesce,
+                        ctx,
+                        event_tx,
+                    )
+                    .await?;
+                }
+                if has_thinking {
+                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, event_tx)
+                        .await?;
                 }
             }
-        } else if !piece.is_empty() || thought_sig.is_some() {
-            acc.parts.push(PartState::Text {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            });
-        }
-    }
-
-    Ok(())
-}
-
-fn prepare_turn_finalization(
-    acc: StreamAccumulator,
-    ctx: &ParseContext,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<PendingTurnFinalization, GoogleError> {
-    let usage = acc.usage.unwrap_or_default();
-    let has_usage = acc.usage.is_some();
-    let emitted_any_delta = acc.emitted_any_delta;
-    let mut pending_events = Vec::new();
-    if !acc.acknowledged {
-        pending_events.push(ProviderEvent::RequestAcknowledged {
-            response_id: acc.response_id.clone(),
-            acknowledged_at_unix_ms: ctx.now_unix_ms,
-        });
-    }
-
-    // ------------------------------------------------------------------------
-    // Safety / Recitation / Prompt-Block / Malformed-Function-Call Isolation:
-    // Emit `ProviderEvent::RefusalDiagnostic` and isolate blocked content from
-    // canonical `assistant_content` and `tool_calls`!
-    // ------------------------------------------------------------------------
-    if let Some(ref block_reason) = acc.prompt_block_reason {
-        let msg = acc
-            .prompt_block_message
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map_or_else(
-                || format!("Prompt blocked by Gemini safety filter ({block_reason})"),
-                |detail| format!("Prompt blocked ({block_reason}): {detail}"),
-            );
-
-        pending_events.push(ProviderEvent::RefusalDiagnostic {
-            message: msg,
-            provider_code: Some(block_reason.clone()),
-        });
-        if has_usage {
-            pending_events.push(ProviderEvent::UsageUpdate(usage));
-        }
-
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
-            assistant_content: Vec::new(),
-            tool_calls: Vec::new(),
-            finish_reason: ProviderFinishReason::ContentFilter,
-            usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        pending_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(PendingTurnFinalization {
-            result,
-            emitted_any_delta,
-            pending_events,
-        });
-    }
-
-    if let Some(ref reason) = acc.finish_reason {
-        if is_safety_or_refusal_finish_reason(reason) {
-            let msg = format!("Gemini response isolated due to finishReason={reason}");
-            pending_events.push(ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: Some(reason.clone()),
-            });
-            if has_usage {
-                pending_events.push(ProviderEvent::UsageUpdate(usage));
+            HealedEmitOrder::ThinkingThenText => {
+                if has_thinking {
+                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, event_tx)
+                        .await?;
+                }
+                if has_text {
+                    let coalesce_text = allow_coalesce && !has_thinking;
+                    emit_text_delta(
+                        acc,
+                        guarded.chunk.text_delta,
+                        effective_sig.take(),
+                        coalesce_text,
+                        ctx,
+                        event_tx,
+                    )
+                    .await?;
+                }
             }
+        }
 
-            let finish_reason = if is_malformed_finish_reason(reason) {
-                ProviderFinishReason::Error
+        if let Some(remaining_sig) = effective_sig {
+            if guarded.healer_has_buffered_bytes {
+                acc.pending_text_signature = Some(remaining_sig);
             } else {
-                ProviderFinishReason::ContentFilter
-            };
-
-            let result = ProviderTurnResult {
-                response_id: acc.response_id,
-                assistant_content: Vec::new(),
-                tool_calls: Vec::new(),
-                finish_reason,
-                usage,
-                replay_attachments: Vec::new(),
-                continuation: None,
-            };
-            pending_events.push(ProviderEvent::Completed(result.clone()));
-            return Ok(PendingTurnFinalization {
-                result,
-                emitted_any_delta,
-                pending_events,
-            });
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // RFC-0001 B4: Validate all `functionCall` parts in the batch BEFORE
-    // emitting ANY `ToolCallProposed` or `Completed` event!
-    // ------------------------------------------------------------------------
-    validate_function_call_batch(&acc.parts)?;
-
-    let mut assistant_content: Vec<ContentBlock> = Vec::new();
-    let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
-    let mut signed_parts: Vec<GoogleSignedPartRecord> = Vec::new();
-    let mut correlations: Vec<GoogleCallCorrelation> = Vec::new();
-    let mut has_host_tool_calls = false;
-
-    let mut part_index = 0usize;
-    for part in acc.parts {
-        let is_sent_back = match &part {
-            PartState::Thought {
-                thought_signature, ..
-            } => thought_signature.is_some(),
-            PartState::Text { .. } | PartState::FunctionCall { .. } => true,
-        };
-        match part {
-            PartState::Thought {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
-                    signed_parts.push(GoogleSignedPartRecord {
-                        part_index,
-                        kind: GoogleSignedPartKind::Thought,
-                        thought_signature: sig.clone(),
-                        text: Some(text.clone()),
-                        tool_name: None,
-                        provider_call_id: None,
-                        logical_call_id: None,
-                    });
-                }
-                if !text.is_empty() || thought_signature.is_some() {
-                    assistant_content.push(ContentBlock::Reasoning {
-                        text,
-                        signature: thought_signature,
-                    });
-                }
-            }
-
-            PartState::Text {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
-                    signed_parts.push(GoogleSignedPartRecord {
-                        part_index,
-                        kind: GoogleSignedPartKind::Text,
-                        thought_signature: sig.clone(),
-                        text: Some(text.clone()),
-                        tool_name: None,
-                        provider_call_id: None,
-                        logical_call_id: None,
-                    });
-                }
-                if !text.is_empty() {
-                    assistant_content.push(ContentBlock::Text { text });
-                }
-            }
-
-            PartState::FunctionCall {
-                logical_call_id,
-                call_ordinal,
-                raw_name,
-                explicit_id,
-                arguments_json,
-                thought_signature,
-            } => {
-                let provider_call_id = match explicit_id {
-                    ExplicitIdField::Omitted => None,
-                    ExplicitIdField::Explicit(raw) => {
-                        let trimmed = raw.trim();
-                        Some(ProviderCallId::new(trimmed).map_err(|error| {
-                            GoogleError::MalformedNativeCorrelation {
-                                kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                                logical_call_ids: vec![logical_call_id],
-                                native_call_id: Some(scrub_error_label(trimmed)),
-                                detail: format!("invalid explicit functionCall.id: {error}"),
-                            }
-                        })?)
-                    }
-                };
-
-                if let Some(sig) = thought_signature {
-                    signed_parts.push(GoogleSignedPartRecord {
-                        part_index,
-                        kind: GoogleSignedPartKind::FunctionCall,
-                        thought_signature: sig,
-                        text: None,
-                        tool_name: Some(raw_name.clone()),
-                        provider_call_id: provider_call_id
-                            .as_ref()
-                            .map(|id| id.as_str().to_owned()),
-                        logical_call_id: Some(logical_call_id),
-                    });
-                }
-
-                correlations.push(GoogleCallCorrelation {
-                    logical_call_id,
-                    provider_call_id: provider_call_id.clone(),
-                    tool_name: raw_name.clone(),
-                    call_ordinal,
-                    execution_owner: ExecutionOwner::Host,
-                });
-
-                let spec = ToolCallSpec {
-                    logical_call_id,
-                    provider_call_id,
-                    provider_item_id: None,
-                    execution_owner: ExecutionOwner::Host,
-                    tool_name: raw_name,
-                    arguments_json,
-                };
-                has_host_tool_calls = true;
-                assistant_content.push(ContentBlock::ToolCall(spec.clone()));
-                tool_calls.push(spec);
-            }
-        }
-        part_index += usize::from(is_sent_back);
-    }
-
-    // Batch passed B4 validation cleanly: queue ToolCallProposed in canonical order.
-    for spec in &tool_calls {
-        pending_events.push(ProviderEvent::ToolCallProposed(spec.clone()));
-    }
-
-    if has_usage {
-        pending_events.push(ProviderEvent::UsageUpdate(usage));
-    }
-
-    let replay_attachments = build_replay_attachments(
-        ctx,
-        acc.response_id.as_deref(),
-        signed_parts,
-        correlations,
-        replay_store,
-    )?;
-    for att in &replay_attachments {
-        pending_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
-    }
-
-    let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
-
-    let result = ProviderTurnResult {
-        response_id: acc.response_id,
-        assistant_content,
-        tool_calls,
-        finish_reason,
-        usage,
-        replay_attachments,
-        continuation: None,
-    };
-
-    pending_events.push(ProviderEvent::Completed(result.clone()));
-    Ok(PendingTurnFinalization {
-        result,
-        emitted_any_delta,
-        pending_events,
-    })
-}
-
-/// Strictly enforce RFC-0001 B4 on all `functionCall` parts in the batch:
-/// - Every `functionCall` MUST have a non-empty, non-whitespace `name`.
-/// - Whenever Gemini emits an explicit `functionCall.id`, it MUST be non-empty, valid, and
-///   unique across the entire batch (duplicate explicit IDs reject the whole batch before execution!).
-/// - When Gemini API versions omit `functionCall.id`, positional correlation metadata is used
-///   without fabricating synthetic native IDs.
-fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> {
-    let mut explicit_id_order: Vec<String> = Vec::new();
-    let mut logical_ids_by_explicit: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
-
-    for part in parts {
-        let PartState::FunctionCall {
-            logical_call_id,
-            raw_name,
-            explicit_id,
-            ..
-        } = part
-        else {
-            continue;
-        };
-
-        if raw_name.trim().is_empty() {
-            return Err(GoogleError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
-                logical_call_ids: vec![*logical_call_id],
-                native_call_id: match explicit_id {
-                    ExplicitIdField::Explicit(id) if !id.trim().is_empty() => {
-                        Some(scrub_error_label(id.trim()))
-                    }
-                    _ => None,
-                },
-                detail: format!(
-                    "functionCall ({logical_call_id}) missing or empty function name; batch rejected before execution"
-                ),
-            });
-        }
-
-        if let ExplicitIdField::Explicit(raw_id) = explicit_id {
-            let trimmed = raw_id.trim();
-            if trimmed.is_empty() {
-                return Err(GoogleError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                    logical_call_ids: vec![*logical_call_id],
-                    native_call_id: None,
-                    detail: format!(
-                        "functionCall `{}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution",
-                        scrub_error_label(raw_name)
-                    ),
-                });
-            }
-            if let Err(err) = ProviderCallId::new(trimmed) {
-                return Err(GoogleError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                    logical_call_ids: vec![*logical_call_id],
-                    native_call_id: Some(scrub_error_label(trimmed)),
-                    detail: format!(
-                        "functionCall `{}` ({logical_call_id}) supplied invalid explicit id: {err}",
-                        scrub_error_label(raw_name)
-                    ),
-                });
-            }
-
-            let entry = logical_ids_by_explicit
-                .entry(trimmed.to_owned())
-                .or_insert_with(|| {
-                    explicit_id_order.push(trimmed.to_owned());
-                    Vec::new()
-                });
-            entry.push(*logical_call_id);
-        }
-    }
-
-    for native_id in explicit_id_order {
-        if let Some(logical_ids) = logical_ids_by_explicit.get(&native_id) {
-            if logical_ids.len() > 1 {
-                return Err(GoogleError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::DuplicateExplicitCallId,
-                    logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(scrub_error_label(&native_id)),
-                    detail: format!(
-                        "duplicate explicit Gemini functionCall.id `{}` across {} calls ({:?}); batch rejected before execution",
-                        scrub_error_label(&native_id),
-                        logical_ids.len(),
-                        logical_ids
-                    ),
-                });
+                append_text_part(acc, "", Some(remaining_sig), allow_coalesce);
             }
         }
     }
@@ -776,139 +487,158 @@ fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> 
     Ok(())
 }
 
-fn build_replay_attachments(
+pub(super) async fn finish_stream_guards(
+    acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    response_id: Option<&str>,
-    signed_parts: Vec<GoogleSignedPartRecord>,
-    correlations: Vec<GoogleCallCorrelation>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<Vec<ReplayAttachment>, GoogleError> {
-    let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
-    let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-        .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), GoogleError> {
+    flush_text_healer(acc, ctx, event_tx).await?;
+    acc.guards.finish_loop_detector()?;
+    Ok(())
+}
 
-    let mut attachments = Vec::new();
+async fn flush_text_healer(
+    acc: &mut StreamAccumulator,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), GoogleError> {
+    let tail = acc.guards.flush_text()?;
+    let mut pending_sig = acc.pending_text_signature.take();
 
-    if !signed_parts.is_empty() {
-        let payload = GoogleSignedBlocksPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            parts: signed_parts,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| GoogleError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
+    if !tail.thinking_delta.is_empty() {
+        emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, event_tx).await?;
+    }
+    if !tail.text_delta.is_empty() {
+        emit_text_delta(
+            acc,
+            tail.text_delta,
+            pending_sig.take(),
+            true,
+            ctx,
+            event_tx,
+        )
+        .await?;
+    }
+    if let Some(remaining_sig) = pending_sig {
+        append_text_part(acc, "", Some(remaining_sig), true);
+    }
+    Ok(())
+}
 
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:thought_signatures", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::SignedBlock,
+async fn emit_healed_thinking_delta(
+    acc: &mut StreamAccumulator,
+    delta: String,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), GoogleError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    ensure_acknowledged(acc, ctx, event_tx).await?;
+    send_event(
+        event_tx,
+        ProviderEvent::ReasoningDelta {
+            delta: delta.clone(),
+        },
+    )
+    .await?;
+    acc.emitted_any_delta = true;
+    append_thought_part(acc, &delta, None, true);
+    Ok(())
+}
+
+async fn emit_text_delta(
+    acc: &mut StreamAccumulator,
+    delta: String,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+    ctx: &ParseContext,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), GoogleError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    ensure_acknowledged(acc, ctx, event_tx).await?;
+    send_event(
+        event_tx,
+        ProviderEvent::TextDelta {
+            delta: delta.clone(),
+        },
+    )
+    .await?;
+    acc.emitted_any_delta = true;
+    append_text_part(acc, &delta, thought_sig, allow_coalesce);
+    Ok(())
+}
+
+fn append_thought_part(
+    acc: &mut StreamAccumulator,
+    piece: &str,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+) {
+    // Coalesce consecutive streaming thought deltas into the open Thought part while
+    // retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
+    // within the same chunk or moving signatures across distinct blocks).
+    let can_coalesce = allow_coalesce
+        && matches!(
+            acc.parts.last(),
+            Some(PartState::Thought {
+                thought_signature: existing_sig,
+                ..
+            }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+        );
+
+    if can_coalesce {
+        if let Some(PartState::Thought {
+            text,
+            thought_signature,
+        }) = acc.parts.last_mut()
+        {
+            text.push_str(piece);
+            if let Some(sig) = thought_sig {
+                *thought_signature = Some(sig);
+            }
+        }
+    } else {
+        acc.parts.push(PartState::Thought {
+            text: piece.to_owned(),
+            thought_signature: thought_sig,
         });
     }
+}
 
-    if !correlations.is_empty() {
-        let payload = GoogleCorrelationPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            correlations,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| GoogleError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner,
-            format_version,
-            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::CorrelationMetadata,
+fn append_text_part(
+    acc: &mut StreamAccumulator,
+    piece: &str,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+) {
+    let can_coalesce = allow_coalesce
+        && matches!(
+            acc.parts.last(),
+            Some(PartState::Text {
+                thought_signature: existing_sig,
+                ..
+            }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
+        );
+    if can_coalesce {
+        if let Some(PartState::Text {
+            text,
+            thought_signature,
+        }) = acc.parts.last_mut()
+        {
+            text.push_str(piece);
+            if let Some(sig) = thought_sig {
+                *thought_signature = Some(sig);
+            }
+        }
+    } else if !piece.is_empty() || thought_sig.is_some() {
+        acc.parts.push(PartState::Text {
+            text: piece.to_owned(),
+            thought_signature: thought_sig,
         });
     }
-
-    Ok(attachments)
-}
-
-fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "SAFETY"
-            | "RECITATION"
-            | "PROHIBITED_CONTENT"
-            | "BLOCKLIST"
-            | "SPII"
-            | "IMAGE_SAFETY"
-            | "IMAGE_RECITATION"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "MALFORMED_FUNCTION_CALL"
-            | "MALFORMED_RESPONSE"
-            | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-fn is_malformed_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    finish_reason: Option<&str>,
-) -> ProviderFinishReason {
-    if has_host_tool_calls {
-        return ProviderFinishReason::ToolCalls;
-    }
-    match finish_reason {
-        Some("STOP") | None => ProviderFinishReason::Stop,
-        Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        // Every other reason, such as `OTHER` or `LANGUAGE`, means that the reply was broken off.
-        Some(_) => ProviderFinishReason::Error,
-    }
-}
-
-fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
-    if !val.is_object() {
-        return None;
-    }
-    let candidates = val
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thoughts = val
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = val
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let prompt = val
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| total.saturating_sub(candidates.saturating_add(thoughts)));
-    let cached = val
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(prompt);
-
-    Some(TokenUsage {
-        input_tokens: prompt,
-        output_tokens: candidates.saturating_add(thoughts),
-        cached_input_tokens: cached,
-        reasoning_tokens: thoughts,
-    })
 }
 
 async fn ensure_acknowledged(

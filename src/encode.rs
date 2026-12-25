@@ -19,9 +19,9 @@ mod options;
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
-    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
-    ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+    CanonicalMessage, ContentBlock, ContentDigest, EffortPolicy, ExecutionOwner, LogicalCallId,
+    MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    ReplayMode, ThinkingEffort, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
 pub use oms_provider_support::media::{
     EncodedImageBlock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
@@ -35,9 +35,10 @@ pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
 use self::options::{
-    build_generation_config, encode_image_ref_part, encode_service_tier,
-    encode_tool_outcome_with_images, format_completed_tool_response,
+    build_generation_config, encode_image_ref_part, encode_tool_outcome_with_images,
+    format_completed_tool_response, resolve_cached_content,
 };
+pub use self::options::{effective_cache_retention, effective_service_tier, encode_service_tier};
 use crate::{
     config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
@@ -48,13 +49,18 @@ use crate::{
 };
 
 /// Options controlling Gemini request encoding (contribution lookup, verbatim replay store,
-/// multimodal image payload resolution, and additive [`ModelRequestOptions`]).
+/// multimodal image payload resolution, additive [`ModelRequestOptions`], model-aware
+/// [`EffortPolicy`], and per-request `cachedContent` overrides).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
     pub model_options: Option<&'a ModelRequestOptions>,
+    pub effort_policy: Option<EffortPolicy>,
+    pub parent_effort: Option<ThinkingEffort>,
+    pub hide_thinking_summary: Option<bool>,
+    pub cached_content: Option<&'a str>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -64,6 +70,10 @@ impl<'a> EncodeOptions<'a> {
             replay_store: None,
             image_resolver: None,
             model_options: None,
+            effort_policy: None,
+            parent_effort: None,
+            hide_thinking_summary: None,
+            cached_content: None,
         }
     }
 
@@ -90,6 +100,36 @@ impl<'a> EncodeOptions<'a> {
     /// Supply Wave 0 [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
     pub const fn with_model_options(mut self, model_options: &'a ModelRequestOptions) -> Self {
         self.model_options = Some(model_options);
+        self
+    }
+
+    /// Supply a per-request model-aware [`EffortPolicy`] overriding config thinking settings
+    /// (`P1-04`).
+    pub const fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
+        self.effort_policy = Some(effort_policy);
+        self
+    }
+
+    /// Shorthand for `.with_effort_policy(EffortPolicy::Persistent(effort))`.
+    pub const fn with_thinking_effort(self, effort: ThinkingEffort) -> Self {
+        self.with_effort_policy(EffortPolicy::Persistent(effort))
+    }
+
+    /// Supply the parent session's [`ThinkingEffort`] for [`EffortPolicy::Inherit`].
+    pub const fn with_parent_effort(mut self, parent_effort: ThinkingEffort) -> Self {
+        self.parent_effort = Some(parent_effort);
+        self
+    }
+
+    /// Override whether Google returns thought summaries (`includeThoughts`) on this request.
+    pub const fn with_hide_thinking_summary(mut self, hide: bool) -> Self {
+        self.hide_thinking_summary = Some(hide);
+        self
+    }
+
+    /// Supply a per-request caller-owned Google `cachedContent` resource reference.
+    pub const fn with_cached_content(mut self, cached_content: &'a str) -> Self {
+        self.cached_content = Some(cached_content);
         self
     }
 }
@@ -528,14 +568,12 @@ pub fn encode_generate_content_request_with_options(
         );
     }
 
-    if let Some(gen_cfg) = build_generation_config(config, options.model_options) {
+    if let Some(gen_cfg) = build_generation_config(config, model, options) {
         body.insert("generationConfig".to_owned(), gen_cfg);
     }
 
-    if let Some(service_tier) = options
-        .model_options
-        .and_then(|model_options| encode_service_tier(model_options.service_tier))
-    {
+    let resolved_tier = effective_service_tier(config, options.model_options);
+    if let Some(service_tier) = encode_service_tier(resolved_tier) {
         body.insert(
             "serviceTier".to_owned(),
             Value::String(service_tier.to_owned()),
@@ -544,12 +582,16 @@ pub fn encode_generate_content_request_with_options(
 
     // Gemini handles implicit prompt caching automatically and binds explicit caching to
     // caller-managed `cachedContent` resources rather than per-request cache-retention TTL
-    // wire fields; preserve any configured `cachedContent` resource regardless of
-    // `ModelRequestOptions::cache_retention`.
-    if let Some(ref cached) = config.cached_content {
-        if !cached.trim().is_empty() {
-            body.insert("cachedContent".to_owned(), Value::String(cached.clone()));
-        }
+    // wire fields; validate any configured or per-request `cachedContent` reference fail-closed
+    // and reject conflicting request-level `systemInstruction` or `tools`.
+    let _effective_retention = effective_cache_retention(config, options.model_options);
+    if let Some(cached) = resolve_cached_content(
+        config,
+        options,
+        !system_parts.is_empty(),
+        !plan.tools.is_empty(),
+    )? {
+        body.insert("cachedContent".to_owned(), Value::String(cached));
     }
 
     let body_val = Value::Object(body);
