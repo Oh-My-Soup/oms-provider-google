@@ -86,6 +86,7 @@ pub(super) struct StreamAccumulator {
     pub(super) seen_any_chunk: bool,
     guards: StreamGuardState,
     pending_text_signature: Option<String>,
+    active_text_signature: Option<String>,
 }
 
 impl StreamAccumulator {
@@ -412,13 +413,29 @@ async fn ingest_part(
     // 3. Ordinary visible `text` part (may carry leaked markup healed by `StreamMarkupHealer`
     //    and/or a verbatim `thoughtSignature`).
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
-        let sig_conflicts = thought_sig.is_some()
-            && acc
-                .pending_text_signature
-                .as_ref()
-                .is_some_and(|existing| Some(existing) != thought_sig.as_ref());
+        let last_text_sig = match acc.parts.last() {
+            Some(PartState::Text {
+                thought_signature: Some(existing),
+                ..
+            }) => Some(existing.as_str()),
+            _ => None,
+        };
+        let sig_conflicts = thought_sig.as_deref().is_some_and(|incoming| {
+            acc.pending_text_signature
+                .as_deref()
+                .is_some_and(|existing| existing != incoming)
+                || last_text_sig.is_some_and(|existing| existing != incoming)
+                || acc
+                    .active_text_signature
+                    .as_deref()
+                    .is_some_and(|existing| existing != incoming)
+        });
         if !allow_coalesce || sig_conflicts {
             flush_text_healer(acc, ctx, event_tx).await?;
+        }
+
+        if let Some(ref incoming_sig) = thought_sig {
+            acc.active_text_signature = Some(incoming_sig.clone());
         }
 
         if piece.is_empty() {
@@ -504,6 +521,7 @@ async fn flush_text_healer(
 ) -> Result<(), GoogleError> {
     let tail = acc.guards.flush_text()?;
     let mut pending_sig = acc.pending_text_signature.take();
+    acc.active_text_signature = None;
 
     if !tail.thinking_delta.is_empty() {
         emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, event_tx).await?;

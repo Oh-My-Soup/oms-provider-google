@@ -74,8 +74,12 @@ pub struct GoogleStreamGuardsConfig {
     /// When `true` (default), a detected thinking loop aborts the stream immediately with
     /// [`GoogleError::ThinkingLoopDetected`]. When `false`, hooks are notified without aborting.
     pub abort_on_thinking_loop: bool,
-    /// When `true` (default), scans incoming text, reasoning, and tool arguments with
+    /// When `true` (default), scans incoming visible text and reasoning deltas with
     /// [`detect_harmony_leak`] and notifies [`GoogleStreamHooks::on_harmony_leak`].
+    ///
+    /// Tool-call arguments arrive from Gemini as parsed JSON values and are sanitized for `DSML`
+    /// argument leaks under [`Self::stream_heal`] rather than scanned with
+    /// [`detect_harmony_leak`].
     pub detect_harmony_leaks: bool,
 }
 
@@ -206,6 +210,9 @@ struct RollingHarmonyScanner {
     tail: String,
     active_fence: Option<(u8, usize)>,
     line_prefix: String,
+    line_prefix_full: bool,
+    line_overflow_non_ws: bool,
+    line_overflow_backtick: bool,
 }
 
 impl RollingHarmonyScanner {
@@ -214,6 +221,9 @@ impl RollingHarmonyScanner {
             tail: String::new(),
             active_fence: None,
             line_prefix: String::new(),
+            line_prefix_full: false,
+            line_overflow_non_ws: false,
+            line_overflow_backtick: false,
         }
     }
 
@@ -223,8 +233,9 @@ impl RollingHarmonyScanner {
         }
         // Process line-by-line so Markdown fenced code blocks spanning chunks toggle accurately.
         for segment in delta.split_inclusive('\n') {
+            let was_in_fence = self.active_fence.is_some();
             self.update_fence_state(segment);
-            if self.active_fence.is_some() {
+            if was_in_fence || self.active_fence.is_some() {
                 self.tail.clear();
                 continue;
             }
@@ -269,42 +280,84 @@ impl RollingHarmonyScanner {
     }
 
     fn update_fence_state(&mut self, segment: &str) {
-        if self.line_prefix.len() < 64 {
+        let without_lf = segment.strip_suffix('\n').unwrap_or(segment);
+        let line_part = if segment.ends_with('\n') {
+            without_lf.strip_suffix('\r').unwrap_or(without_lf)
+        } else {
+            without_lf
+        };
+        let overflow = if self.line_prefix_full {
+            line_part
+        } else {
             let room = 64usize.saturating_sub(self.line_prefix.len());
-            let take = floor_char_boundary(segment, room);
-            if let Some(prefix_part) = segment.get(..take) {
+            let take = floor_char_boundary(line_part, room);
+            if let Some(prefix_part) = line_part.get(..take) {
                 self.line_prefix.push_str(prefix_part);
+            }
+            if take < line_part.len() || self.line_prefix.len() >= 64 {
+                self.line_prefix_full = true;
+            }
+            line_part.get(take..).unwrap_or_default()
+        };
+        if !overflow.is_empty() {
+            if overflow.bytes().any(|byte| !matches!(byte, b' ' | b'\t')) {
+                self.line_overflow_non_ws = true;
+            }
+            if overflow.as_bytes().contains(&b'`') {
+                self.line_overflow_backtick = true;
             }
         }
         if segment.ends_with('\n') {
             self.evaluate_fence_line();
             self.line_prefix.clear();
+            self.line_prefix_full = false;
+            self.line_overflow_non_ws = false;
+            self.line_overflow_backtick = false;
         }
     }
 
     fn evaluate_fence_line(&mut self) {
-        let trimmed = self.line_prefix.trim_start_matches([' ', '\t']);
-        let bytes = trimmed.as_bytes();
-        let Some(&first) = bytes.first() else {
+        // CommonMark §4.5: fenced code blocks permit at most 3 leading ASCII spaces (never tabs
+        // or 4+ spaces, which start an indented code block), matching `StreamMarkupHealer`.
+        let line = self
+            .line_prefix
+            .strip_suffix('\r')
+            .unwrap_or(&self.line_prefix);
+        let bytes = line.as_bytes();
+        let spaces = bytes
+            .iter()
+            .take(4)
+            .take_while(|&&byte| byte == b' ')
+            .count();
+        if spaces > 3 {
+            return;
+        }
+        let Some(&first) = bytes.get(spaces) else {
             return;
         };
         if !matches!(first, b'`' | b'~') {
             return;
         }
-        let count = bytes.iter().take_while(|&&byte| byte == first).count();
+        let after_spaces = bytes.get(spaces..).unwrap_or_default();
+        let count = after_spaces
+            .iter()
+            .take_while(|&&byte| byte == first)
+            .count();
         if count < 3 {
             return;
         }
-        let rest = trimmed.get(count..).unwrap_or_default().trim();
+        let rest = line.get(spaces.saturating_add(count)..).unwrap_or_default();
         match self.active_fence {
             None => {
                 // Opening backtick fence must not contain backticks in its info string.
-                if first == b'~' || !rest.contains('`') {
+                if first == b'~' || (!rest.contains('`') && !self.line_overflow_backtick) {
                     self.active_fence = Some((first, count));
                 }
             }
             Some((open_char, open_count)) => {
-                if first == open_char && count >= open_count && rest.is_empty() {
+                let trailing_ws_only = !self.line_overflow_non_ws
+                    && rest.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+                if first == open_char && count >= open_count && trailing_ws_only {
                     self.active_fence = None;
                 }
             }
@@ -440,14 +493,13 @@ impl StreamGuardState {
         })
     }
 
-    /// Flush any held-back bytes in [`StreamMarkupHealer`] at a part boundary or stream EOF.
+    /// Flush held-back bytes and close any open [`StreamMarkupHealer`] state-machine states
+    /// (`InThinkingTag`, `InFencedThinking`, `InDsmlEnvelope`, `HarmonyToolBody`, dangling Harmony
+    /// prefixes) at a part boundary or stream EOF.
     pub(super) fn flush_text(&mut self) -> Result<StreamHealChunk, GoogleError> {
         let Some(ref mut healer) = self.healer else {
             return Ok(StreamHealChunk::default());
         };
-        if healer.buffered_len() == 0 {
-            return Ok(StreamHealChunk::default());
-        }
         let tail = healer.flush();
         self.notify_healed(&tail);
         if !tail.thinking_delta.is_empty() {

@@ -509,7 +509,7 @@ fn parse_counter_window(
             let clamped_rem = rem.min(lim);
             let used_count = lim.saturating_sub(clamped_rem);
             let pct_used = ratio_to_percent(used_count, lim);
-            let pct_rem = (100.0 - pct_used).clamp(0.0, 100.0);
+            let pct_rem = round_tenths(100.0 - pct_used);
             (
                 Some(pct_used),
                 Some(pct_rem),
@@ -852,7 +852,10 @@ fn status_from_used_pct(used_pct: f64) -> GoogleQuotaStatus {
     }
 }
 
-fn aggregate_status(windows: &[GoogleQuotaWindow], force_exhausted: bool) -> GoogleQuotaStatus {
+pub(super) fn aggregate_status(
+    windows: &[GoogleQuotaWindow],
+    force_exhausted: bool,
+) -> GoogleQuotaStatus {
     if force_exhausted {
         return GoogleQuotaStatus::Exhausted;
     }

@@ -629,8 +629,12 @@ fn merge_response_header_metadata(
         now_ms,
         snapshot.http_status,
     ) {
-        if snapshot.retry_after_ms.is_none() {
-            snapshot.retry_after_ms = header_snapshot.retry_after_ms;
+        if let Some(header_delay) = header_snapshot.retry_after_ms {
+            snapshot.retry_after_ms = Some(
+                snapshot
+                    .retry_after_ms
+                    .map_or(header_delay, |existing| existing.max(header_delay)),
+            );
         }
         for window in header_snapshot.windows {
             if snapshot.windows.len() >= MAX_QUOTA_WINDOWS {
@@ -644,5 +648,47 @@ fn merge_response_header_metadata(
                 snapshot.windows.push(window);
             }
         }
+        let force_exhausted =
+            snapshot.http_status == Some(429) || snapshot.status == GoogleQuotaStatus::Exhausted;
+        snapshot.status = parse::aggregate_status(&snapshot.windows, force_exhausted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_response_header_metadata_takes_max_retry_after_and_recomputes_status() {
+        let now_ms = 1_767_225_600_000_u64;
+        let affinity = ProviderAccountAffinity::new("acct-merge-headers").unwrap();
+
+        let mut snapshot = parse_google_per_user_quota_json(
+            br#"{"remainingPercentage":90.0,"resetTime":"2026-02-01T00:00:00Z"}"#,
+            affinity,
+            now_ms,
+        )
+        .unwrap();
+        snapshot.http_status = Some(200);
+        snapshot.retry_after_ms = Some(5_000);
+        assert_eq!(snapshot.status, GoogleQuotaStatus::Ok);
+
+        // Header reports larger retry-after (12s > 5s) and an exhausted counter window.
+        let headers_larger = BTreeMap::from([
+            ("retry-after".to_owned(), "12".to_owned()),
+            ("x-ratelimit-limit-requests".to_owned(), "100".to_owned()),
+            ("x-ratelimit-remaining-requests".to_owned(), "0".to_owned()),
+        ]);
+        merge_response_header_metadata(&mut snapshot, &headers_larger, now_ms);
+        assert_eq!(snapshot.retry_after_ms, Some(12_000));
+        assert_eq!(snapshot.status, GoogleQuotaStatus::Exhausted);
+        assert!(snapshot.is_exhausted());
+        assert_eq!(snapshot.max_used_pct(), Some(100.0));
+
+        // Subsequent smaller retry-after (3s < 12s) must NOT overwrite the larger 12s delay.
+        let headers_smaller = BTreeMap::from([("retry-after".to_owned(), "3".to_owned())]);
+        merge_response_header_metadata(&mut snapshot, &headers_smaller, now_ms);
+        assert_eq!(snapshot.retry_after_ms, Some(12_000));
+        assert_eq!(snapshot.status, GoogleQuotaStatus::Exhausted);
     }
 }

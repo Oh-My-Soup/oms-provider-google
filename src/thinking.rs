@@ -2,8 +2,13 @@
 //! `thinkingLevel`, and effort clamping) from [`EffortPolicy`] and [`ThinkingEffort`] (`P1-04`).
 //!
 //! # Model-Family Rules
-//! - **Gemini 2.5 Flash / Flash-Lite** (`gemini-2.5-flash*`): budget mode (`128..=24_576`),
-//!   supports clean disabling via `thinkingBudget: 0` with `includeThoughts: false`.
+//! - **Gemini 2.5 Flash** (`gemini-2.5-flash*`, excluding Flash-Lite): budget mode
+//!   (`128..=24_576`), supports clean disabling via `thinkingBudget: 0` with
+//!   `includeThoughts: false`, defaults to `High`.
+//! - **Gemini 2.5 Flash-Lite** (`gemini-2.5-flash-lite*`): budget mode (`512..=24_576`),
+//!   thinking disabled by default (`default_effort: Off`, `thinkingBudget: 0`, aligning with both
+//!   Google's Gemini API and `oms-model-catalog`); positive budgets `< 512` clamp up to `512` so
+//!   upstream never rejects `1..=511` with `HTTP 400 INVALID_ARGUMENT`.
 //! - **Gemini 2.5 Pro** (`gemini-2.5-pro*`): budget mode (`128..=32_768`), mandatory reasoning
 //!   (requesting `Off` clamps up to `min_budget = 128` with `includeThoughts: false` so upstream
 //!   never rejects `thinkingBudget: 0`).
@@ -19,8 +24,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{GoogleThinkingConfig, GoogleThinkingLevel};
 
-/// Documented minimum positive `thinkingBudget` for Gemini 2.5 reasoning models.
+/// Documented minimum positive `thinkingBudget` for Gemini 2.5 Flash and Pro reasoning models.
 pub const GEMINI_25_MIN_THINKING_BUDGET: u32 = 128;
+
+/// Documented minimum positive `thinkingBudget` for Gemini 2.5 Flash-Lite models (`0` disables
+/// thinking by default; positive budgets must be `512..=24_576`).
+pub const GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET: u32 = 512;
 
 /// Default `Low` effort `thinkingBudget` for Gemini 2.5 reasoning models.
 pub const GEMINI_25_LOW_THINKING_BUDGET: u32 = 2_048;
@@ -160,6 +169,16 @@ pub fn google_thinking_spec(model: &str) -> GoogleThinkingSpec {
                 max_budget: GEMINI_25_PRO_MAX_THINKING_BUDGET,
                 default_effort: ThinkingEffort::High,
                 supported_efforts: EFFORTS_GEMINI_25_PRO,
+            };
+        }
+        if rest.contains("flash-lite") || rest.contains("-lite") {
+            return GoogleThinkingSpec {
+                mode: GoogleThinkingMode::Budget,
+                supports_off: true,
+                min_budget: GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET,
+                max_budget: GEMINI_25_FLASH_MAX_THINKING_BUDGET,
+                default_effort: ThinkingEffort::Off,
+                supported_efforts: EFFORTS_GEMINI_25_FLASH,
             };
         }
         return GoogleThinkingSpec {
@@ -303,7 +322,8 @@ pub fn resolve_google_thinking_effort(
 /// - `budget == 0` returns `Some(0)` when the model permits disabling thinking (e.g. Gemini 2.5
 ///   Flash / Flash-Lite), or clamps up to `min_budget` (`128`) on mandatory-reasoning models
 ///   (Gemini 2.5 Pro).
-/// - `budget > 0` clamps strictly to `min_budget..=max_budget`.
+/// - `budget > 0` clamps strictly to `min_budget..=max_budget` (`128..=24_576` on Gemini 2.5
+///   Flash, `512..=24_576` on Gemini 2.5 Flash-Lite, `128..=32_768` on Gemini 2.5 Pro).
 pub fn clamp_gemini_thinking_budget(model: &str, budget: u32) -> Option<u32> {
     let spec = google_thinking_spec(model);
     if spec.mode != GoogleThinkingMode::Budget {
@@ -417,7 +437,7 @@ fn budget_for_clamped_effort(spec: &GoogleThinkingSpec, effort: ThinkingEffort) 
                 spec.min_budget
             };
         }
-        ThinkingEffort::Minimal => GEMINI_25_MIN_THINKING_BUDGET,
+        ThinkingEffort::Minimal => spec.min_budget,
         ThinkingEffort::Low => GEMINI_25_LOW_THINKING_BUDGET,
         ThinkingEffort::Medium => GEMINI_25_MEDIUM_THINKING_BUDGET,
         ThinkingEffort::High | ThinkingEffort::Xhigh | ThinkingEffort::Max => spec.max_budget,

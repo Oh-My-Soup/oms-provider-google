@@ -14,8 +14,9 @@
 //!   foreign or compatibility-mismatched attachments safely.
 //! - **Model-Aware Gemini 2.5 `thinkingBudget` & Gemini 3+/4+ `thinkingLevel` (`thinking.rs`)**:
 //!   Resolves [`oms_contracts::EffortPolicy`] and [`oms_contracts::ThinkingEffort`] against
-//!   per-family bounds (`Off -> 0` with `includeThoughts: false` on Gemini 2.5 Flash/Lite,
-//!   mandatory `128..=32_768` clamping on Gemini 2.5 Pro, `thinkingLevel` on Gemini 3.x/4.x).
+//!   per-family bounds (`Off -> 0` with `includeThoughts: false` on Gemini 2.5 Flash (`128..=24_576`)
+//!   and Flash-Lite (`512..=24_576`, `Off` by default), mandatory `128..=32_768` clamping on
+//!   Gemini 2.5 Pro, `thinkingLevel` on Gemini 3.x/4.x).
 //! - **Canonical Function Calling & RFC-0001 B4 Enforcement**: Supports both explicit
 //!   `functionCall.id` (rejecting empty or duplicate explicit IDs BEFORE execution) and
 //!   positional id-less Gemini correlation via `ReplayMode::CorrelationMetadata` (never
@@ -93,8 +94,8 @@ pub use replay::{
     load_verified_payload, store_verified_payload,
 };
 pub use thinking::{
-    GEMINI_25_FLASH_MAX_THINKING_BUDGET, GEMINI_25_LOW_THINKING_BUDGET,
-    GEMINI_25_MEDIUM_THINKING_BUDGET, GEMINI_25_MIN_THINKING_BUDGET,
+    GEMINI_25_FLASH_LITE_MIN_THINKING_BUDGET, GEMINI_25_FLASH_MAX_THINKING_BUDGET,
+    GEMINI_25_LOW_THINKING_BUDGET, GEMINI_25_MEDIUM_THINKING_BUDGET, GEMINI_25_MIN_THINKING_BUDGET,
     GEMINI_25_PRO_MAX_THINKING_BUDGET, GoogleThinkingMode, GoogleThinkingSpec,
     ResolvedGoogleThinking, clamp_gemini_thinking_budget, google_thinking_spec,
     map_effort_to_google_thinking_level, resolve_google_thinking, resolve_google_thinking_effort,
