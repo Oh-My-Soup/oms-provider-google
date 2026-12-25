@@ -2,12 +2,28 @@
 
 use oms_contracts::{ProviderEvent, ProviderTurnResult};
 use oms_provider_support::{
-    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame, SseUtf8Error,
+    EventGate, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame,
+    SseUtf8Error,
 };
 use tokio::sync::mpsc;
 
 use super::{ParseContext, StreamAccumulator, finalize_turn, process_sse_data};
 use crate::{config::LogicalCallIdAllocator, error::GoogleError, replay::ReplayPayloadStore};
+
+/// Typed stream-finalization error separating pre-`finishReason` premature EOF (retryable
+/// before any observable output delta is emitted) from terminal parse/validation failures.
+pub(crate) enum StreamFinishError {
+    PrematureEof(GoogleError),
+    Fatal(GoogleError),
+}
+
+impl StreamFinishError {
+    pub(crate) fn into_error(self) -> GoogleError {
+        match self {
+            Self::PrematureEof(error) | Self::Fatal(error) => error,
+        }
+    }
+}
 
 /// Parser for a stream that arrives in chunks of any size.
 #[derive(Debug, Default)]
@@ -18,50 +34,62 @@ pub(crate) struct GenerateContentStreamParser {
 }
 
 impl GenerateContentStreamParser {
-    /// Parse the next bytes and send the events of each complete frame. Returns `true` after
-    /// `[DONE]`, and ignores everything after that.
-    pub(crate) async fn push_chunk(
+    /// Parse the next bytes and emit events through `gate`. Returns `true` after `[DONE]`, and
+    /// ignores everything after that.
+    pub(crate) async fn push_chunk_with_gate(
         &mut self,
         chunk: &[u8],
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        event_tx: &mpsc::Sender<ProviderEvent>,
+        gate: &mut EventGate<'_>,
     ) -> Result<bool, GoogleError> {
         self.decoder.push(chunk);
         while !self.done {
             let Some(frame) = self.decoder.next_frame().map_err(utf8_error)? else {
                 break;
             };
-            self.process_frame(&frame, ctx, id_alloc, event_tx).await?;
+            self.process_frame(&frame, ctx, id_alloc, gate).await?;
         }
         Ok(self.done)
     }
 
-    /// Parse a last frame without an end, and finish the turn.
-    pub(crate) async fn finish(
+    /// Flush any trailing frame and finalize the turn through `gate`.
+    pub(crate) async fn finish_with_gate(
         mut self,
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, GoogleError> {
+        gate: &mut EventGate<'_>,
+    ) -> Result<ProviderTurnResult, StreamFinishError> {
         if !self.done {
-            if let Some(frame) = self.decoder.finish().map_err(utf8_error)? {
-                self.process_frame(&frame, ctx, id_alloc, event_tx).await?;
+            if let Some(frame) = self
+                .decoder
+                .finish()
+                .map_err(|err| StreamFinishError::Fatal(utf8_error(err)))?
+            {
+                self.process_frame(&frame, ctx, id_alloc, gate)
+                    .await
+                    .map_err(StreamFinishError::Fatal)?;
             }
         }
         if !self.acc.seen_any_chunk {
-            return Err(GoogleError::MalformedResponse(
-                "Google Gemini SSE stream contained zero response chunks".to_owned(),
+            return Err(StreamFinishError::PrematureEof(
+                GoogleError::MalformedResponse(
+                    "Google Gemini SSE stream contained zero response chunks".to_owned(),
+                ),
             ));
         }
         if !self.done && !self.acc.has_end_marker() {
-            return Err(GoogleError::MalformedResponse(
-                "Google Gemini SSE stream ended before `finishReason`, so the reply is incomplete"
-                    .to_owned(),
+            return Err(StreamFinishError::PrematureEof(
+                GoogleError::MalformedResponse(
+                    "Google Gemini SSE stream ended before `finishReason`, so the reply is incomplete"
+                        .to_owned(),
+                ),
             ));
         }
-        finalize_turn(self.acc, ctx, replay_store, event_tx).await
+        finalize_turn(self.acc, ctx, replay_store, gate)
+            .await
+            .map_err(StreamFinishError::Fatal)
     }
 
     async fn process_frame(
@@ -69,13 +97,13 @@ impl GenerateContentStreamParser {
         frame: &SseFrame<'_>,
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        event_tx: &mpsc::Sender<ProviderEvent>,
+        gate: &mut EventGate<'_>,
     ) -> Result<(), GoogleError> {
         let length = frame.data.len();
         if length > MAX_SSE_LINE_BYTES {
             return Err(limit_error(SseBodyError::FrameTooLong { length }));
         }
-        self.done = process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, event_tx).await?;
+        self.done = process_sse_data(&frame.data, &mut self.acc, ctx, id_alloc, gate).await?;
         Ok(())
     }
 }
@@ -96,11 +124,15 @@ pub async fn parse_generate_content_stream(
             length: sse_bytes.len(),
         }));
     }
+    let mut gate = EventGate::passthrough(event_tx);
     let mut parser = GenerateContentStreamParser::default();
     parser
-        .push_chunk(sse_bytes, ctx, id_alloc, event_tx)
+        .push_chunk_with_gate(sse_bytes, ctx, id_alloc, &mut gate)
         .await?;
-    parser.finish(ctx, id_alloc, replay_store, event_tx).await
+    parser
+        .finish_with_gate(ctx, id_alloc, replay_store, &mut gate)
+        .await
+        .map_err(StreamFinishError::into_error)
 }
 
 fn limit_error(error: SseBodyError) -> GoogleError {

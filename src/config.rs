@@ -1,10 +1,15 @@
 //! Configuration and auth mode for `oms-provider-google`, and the shared epoch, clock and
 //! `LogicalCallId` sources it uses (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19).
 
+use std::time::Duration;
+
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+use oms_provider_support::retry::{
+    DEFAULT_BASE_DELAY, DEFAULT_EMPTY_COMPLETION_RETRIES, DEFAULT_MAX_ATTEMPTS,
+};
+pub use oms_provider_support::{LogicalCallIdAllocator, retry::RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -179,6 +184,22 @@ pub struct GoogleGeminiConfig {
     /// Whether to target `:streamGenerateContent?alt=sse` (`true`) or `:generateContent` (`false`).
     #[serde(default = "default_true")]
     pub stream: bool,
+    /// Bounded pre-delta retry policy for transient HTTP errors and benign empty completions.
+    #[serde(default = "default_google_retry_policy")]
+    pub retry_policy: RetryPolicy,
+}
+
+/// Default [`RetryPolicy`] for Google Gemini with a 60-second single-retry ceiling and
+/// 120-second cumulative wait ceiling so `google.rpc.RetryInfo` backoff delays (commonly
+/// 30–60 s on 429 responses) are honored rather than rejected immediately.
+pub const fn default_google_retry_policy() -> RetryPolicy {
+    RetryPolicy::new(
+        DEFAULT_MAX_ATTEMPTS,
+        DEFAULT_BASE_DELAY,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        DEFAULT_EMPTY_COMPLETION_RETRIES,
+    )
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -213,6 +234,7 @@ impl GoogleGeminiConfig {
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
+            retry_policy: default_google_retry_policy(),
         }
     }
 
@@ -263,6 +285,13 @@ impl GoogleGeminiConfig {
 
     pub fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
+        self
+    }
+
+    /// Configure the bounded pre-delta [`RetryPolicy`] for transient HTTP errors and empty
+    /// completions.
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
@@ -681,7 +710,7 @@ fn reject_credential_query_params(url: &Url, context: &str) -> Result<(), Google
             let lower = name.trim().to_ascii_lowercase();
             if is_credential_query_param(&lower) {
                 return Err(GoogleError::InvalidConfig(format!(
-                    "{context} must NOT embed credential query parameter `{lower}`; use SecretHandleId"
+                    "{context} must NOT embed credential query parameters; use SecretHandleId"
                 )));
             }
         }
@@ -689,9 +718,8 @@ fn reject_credential_query_params(url: &Url, context: &str) -> Result<(), Google
     Ok(())
 }
 
+/// Matches every name that ends in `key` or `token`, such as `x-goog-api-key` and `oauth_token`,
+/// because gateways choose their own prefix.
 fn is_credential_query_param(lower_name: &str) -> bool {
-    matches!(
-        lower_name,
-        "key" | "api_key" | "api-key" | "apikey" | "access_token" | "access-token" | "token"
-    )
+    lower_name.ends_with("key") || lower_name.ends_with("token")
 }

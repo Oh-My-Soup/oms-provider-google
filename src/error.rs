@@ -1,11 +1,11 @@
 //! Error definitions for `oms-provider-google` (RFC-0001 §4.4 Slot 1, B4, R19).
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
-    UnresolvedContribution,
+    ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
+    ReplayDigestMismatch, UnresolvedContribution,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -66,6 +66,8 @@ pub enum GoogleError {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Provider emitted an explicit in-band JSON `error` payload.
@@ -73,6 +75,7 @@ pub enum GoogleError {
     ProviderResponseFailed {
         code: Option<String>,
         message: String,
+        retry_after: Option<Duration>,
     },
 
     /// Response body or SSE stream was syntactically or semantically malformed.
@@ -86,6 +89,10 @@ pub enum GoogleError {
     /// A prompt contribution that the request must contain has no stored text.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Inline image validation, payload resolution, digest verification, or wire encoding failed.
+    #[error(transparent)]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
@@ -129,10 +136,87 @@ impl From<GoogleError> for SdkError {
             GoogleError::Broker(sdk_err) => sdk_err,
             GoogleError::Contract(contract_err) => Self::Contract(contract_err),
             GoogleError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            GoogleError::HttpStatus {
+                status,
+                retryable,
+                retry_after,
+                ref body_excerpt,
+                ..
+            } => {
+                let context_overflow = is_google_context_overflow(status, body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            GoogleError::ProviderResponseFailed {
+                ref code,
+                ref message,
+                retry_after,
+            } => {
+                let status = google_error_code_status(code.as_deref());
+                let retryable = crate::provider::is_retryable_google_error_code(code.as_deref());
+                let context_overflow = is_google_context_overflow(status, message);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            GoogleError::ImageEncode(img_err) => match img_err {
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. } => {
+                    Self::InvalidArgument(img_err.to_string())
+                }
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
+                ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
+            },
             GoogleError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
             other => Self::Internal(other.to_string()),
         }
     }
+}
+
+fn google_error_code_status(code: Option<&str>) -> u16 {
+    let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) else {
+        return 500;
+    };
+    if let Ok(status) = raw.parse::<u16>() {
+        return status;
+    }
+    match raw.to_ascii_uppercase().as_str() {
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400,
+        "UNAUTHENTICATED" => 401,
+        "PERMISSION_DENIED" => 403,
+        "NOT_FOUND" => 404,
+        "ABORTED" | "ALREADY_EXISTS" => 409,
+        "RESOURCE_EXHAUSTED" => 429,
+        "CANCELLED" => 499,
+        "UNIMPLEMENTED" => 501,
+        "UNAVAILABLE" | "OVERLOADED" => 503,
+        "DEADLINE_EXCEEDED" => 504,
+        _ => 500,
+    }
+}
+
+pub(crate) fn is_google_context_overflow(status: u16, text: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+
+    let lower = text.to_ascii_lowercase();
+    lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("input token count")
+        || lower.contains("token count exceeds")
+        || lower.contains("context length")
+        || lower.contains("context window")
 }

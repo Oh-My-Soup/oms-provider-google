@@ -26,7 +26,7 @@ use oms_provider_google::{
     GoogleGeminiProvider, GoogleThinkingConfig, GoogleThinkingLevel, InMemoryContributionResolver,
     InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_MODEL_ID_LEN,
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind, PROVIDER_MODULE_ID,
-    ParseContext, ReplayPayloadStore, encode_generate_content_request_with_options,
+    ParseContext, ReplayPayloadStore, RetryPolicy, encode_generate_content_request_with_options,
     encode_tool_outcome, parse_generate_content_stream, resolve_google_endpoint, validate_model_id,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -1030,7 +1030,11 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
         Ok(sse_ok(inband_err_sse)),
         http_503,
     ]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker.clone()).unwrap();
+    let provider = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker.clone(),
+    )
+    .unwrap();
 
     // Turn 1: empty-text thoughtSignature parts captured
     let (tx1, _rx1) = mpsc::channel(32);
@@ -1194,7 +1198,7 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
         .await
         .expect_err("an in-band error must fail")
     {
-        GoogleError::ProviderResponseFailed { code, message } => {
+        GoogleError::ProviderResponseFailed { code, message, .. } => {
             let code = code.unwrap();
             assert!(code.starts_with("[REDACTED] c"), "{code}");
             assert!(code.len() <= 131, "{}", code.len());
@@ -1226,7 +1230,11 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_500_raw]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker).unwrap();
+    let provider = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
 
     let (tx1, _rx1) = mpsc::channel(8);
     let err1 = provider
@@ -1238,6 +1246,7 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
             status,
             provider_code,
             body_excerpt,
+            ..
         } => {
             assert_eq!(status, 401);
             assert_eq!(provider_code.as_deref(), Some("UNAUTHENTICATED"));
@@ -1371,9 +1380,12 @@ fn streaming_provider(
     let broker = StreamingBroker {
         response: Mutex::new(Some(response)),
     };
-    let provider = GoogleGeminiProvider::new(default_config(), Arc::new(broker))
-        .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }
 
@@ -1654,6 +1666,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("UNAVAILABLE".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );
@@ -2224,6 +2238,14 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
         (
             "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?Subscription-Key=GatewaySecret",
             Some("GatewaySecret"),
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?x-goog-api-%6bey=EncodedNameSecret",
+            Some("EncodedNameSecret"),
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-2.5-pro:streamGenerateContent?oauth_token=OauthSecret",
+            Some("OauthSecret"),
         ),
         (
             "https://gateway.example/key=PathSecret/v1beta",
