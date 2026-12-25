@@ -1,9 +1,14 @@
 //! Configuration and auth mode for `oms-provider-google`, and the shared epoch, clock and
 //! `LogicalCallId` sources it uses (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19).
 
+use std::time::Duration;
+
 use oms_contracts::{
     CacheRetention, EffortPolicy, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
     SecretHandleId, ServiceTier, ThinkingEffort,
+};
+use oms_provider_support::retry::{
+    DEFAULT_BASE_DELAY, DEFAULT_EMPTY_COMPLETION_RETRIES, DEFAULT_MAX_ATTEMPTS,
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, retry::RetryPolicy};
 pub use oms_sdk::{
@@ -233,8 +238,21 @@ pub struct GoogleGeminiConfig {
     #[serde(default = "default_true")]
     pub stream: bool,
     /// Bounded pre-delta retry policy for transient HTTP errors and benign empty completions.
-    #[serde(default)]
+    #[serde(default = "default_google_retry_policy")]
     pub retry_policy: RetryPolicy,
+}
+
+/// Default [`RetryPolicy`] for Google Gemini with a 60-second single-retry ceiling and
+/// 120-second cumulative wait ceiling so `google.rpc.RetryInfo` backoff delays (commonly
+/// 30–60 s on 429 responses) are honored rather than rejected immediately.
+pub const fn default_google_retry_policy() -> RetryPolicy {
+    RetryPolicy::new(
+        DEFAULT_MAX_ATTEMPTS,
+        DEFAULT_BASE_DELAY,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        DEFAULT_EMPTY_COMPLETION_RETRIES,
+    )
 }
 
 const fn default_timeout_ms() -> u64 {
@@ -297,7 +315,7 @@ impl GoogleGeminiConfig {
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
-            retry_policy: RetryPolicy::default(),
+            retry_policy: default_google_retry_policy(),
         }
     }
 

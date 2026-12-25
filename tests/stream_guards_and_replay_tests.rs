@@ -1248,9 +1248,21 @@ async fn exact_cycle_thinking_loop_aborts_sse_stream_without_retry_or_completed_
 #[tokio::test]
 async fn semantic_near_duplicate_thinking_loop_triggers_guard_and_supports_observe_only_mode() {
     let mut sse = String::new();
-    for step in 1..=10 {
+    let prefixes = [
+        "Wait,",
+        "Actually,",
+        "Hmm,",
+        "Okay,",
+        "Hold on,",
+        "Let me check,",
+        "Still,",
+        "Again,",
+        "Now,",
+        "Right,",
+    ];
+    for prefix in prefixes {
         let paragraph = format!(
-            "Step {step}: I need to carefully inspect the configuration file and verify whether the environment flags match the schema constraints before editing anything.\n\n"
+            "{prefix} I need to carefully inspect the configuration file and verify whether the environment flags match the schema constraints before editing anything.\n\n"
         );
         write!(
             sse,

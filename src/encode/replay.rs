@@ -7,12 +7,10 @@ use oms_contracts::{
     CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole,
     ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode, ToolCallSpec, TurnId,
 };
-use oms_provider_support::{
-    media::ImagePayloadResolver, scrub_error_label, wire_call_ids::native_call_id,
-};
+use oms_provider_support::{scrub_error_label, wire_call_ids::native_call_id};
 use serde_json::{Map, Value, json};
 
-use super::options::encode_image_ref_part;
+use super::options::{ImageSlotKey, RequestImagePlan};
 use crate::{
     config::PROVIDER_MODULE_ID,
     error::{GoogleError, MalformedCorrelationKind},
@@ -36,8 +34,9 @@ pub(super) struct ResolvedReplay {
 /// pieces while advancing the logical index by one.
 pub(super) fn encode_model_parts(
     msg: &CanonicalMessage,
+    msg_idx: usize,
     signed_records: &[GoogleSignedPartRecord],
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    image_plan: &mut RequestImagePlan,
 ) -> Result<Vec<Value>, GoogleError> {
     let mut signed: Vec<&GoogleSignedPartRecord> = signed_records.iter().collect();
     signed.sort_by_key(|record| record.part_index);
@@ -45,7 +44,7 @@ pub(super) fn encode_model_parts(
 
     let mut parts: Vec<Value> = Vec::new();
     let mut logical_index = 0usize;
-    for block in &msg.content {
+    for (block_idx, block) in msg.content.iter().enumerate() {
         let mut part = match block {
             ContentBlock::Text { text } if !text.is_empty() => json!({ "text": text }),
             ContentBlock::ToolCall(spec) if spec.execution_owner == ExecutionOwner::Host => {
@@ -54,7 +53,17 @@ pub(super) fn encode_model_parts(
             ContentBlock::ImageRef {
                 blob_ref,
                 media_type,
-            } => encode_image_ref_part(blob_ref, media_type, image_resolver)?,
+            } => image_plan
+                .take(
+                    ImageSlotKey {
+                        message: msg_idx,
+                        block: block_idx,
+                        tool_result_part: None,
+                    },
+                    blob_ref,
+                    media_type,
+                )?
+                .into_content_part(),
             ContentBlock::ArtifactRef {
                 blob_ref,
                 media_type,

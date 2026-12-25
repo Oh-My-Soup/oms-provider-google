@@ -1030,9 +1030,11 @@ async fn test_6_signature_only_empty_parts_and_error_handling() {
         Ok(sse_ok(inband_err_sse)),
         http_503,
     ]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker.clone())
-        .unwrap()
-        .with_retry_policy(RetryPolicy::no_retry());
+    let provider = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker.clone(),
+    )
+    .unwrap();
 
     // Turn 1: empty-text thoughtSignature parts captured
     let (tx1, _rx1) = mpsc::channel(32);
@@ -1196,7 +1198,7 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
         .await
         .expect_err("an in-band error must fail")
     {
-        GoogleError::ProviderResponseFailed { code, message } => {
+        GoogleError::ProviderResponseFailed { code, message, .. } => {
             let code = code.unwrap();
             assert!(code.starts_with("[REDACTED] c"), "{code}");
             assert!(code.len() <= 131, "{}", code.len());
@@ -1228,9 +1230,11 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_500_raw]));
-    let provider = GoogleGeminiProvider::new(default_config(), broker)
-        .unwrap()
-        .with_retry_policy(RetryPolicy::no_retry());
+    let provider = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
 
     let (tx1, _rx1) = mpsc::channel(8);
     let err1 = provider
@@ -1242,6 +1246,7 @@ async fn test_7_error_body_scrubbing_and_sse_line_body_bounds() {
             status,
             provider_code,
             body_excerpt,
+            ..
         } => {
             assert_eq!(status, 401);
             assert_eq!(provider_code.as_deref(), Some("UNAUTHENTICATED"));
@@ -1375,10 +1380,12 @@ fn streaming_provider(
     let broker = StreamingBroker {
         response: Mutex::new(Some(response)),
     };
-    let provider = GoogleGeminiProvider::new(default_config(), Arc::new(broker))
-        .unwrap()
-        .with_retry_policy(RetryPolicy::no_retry())
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = GoogleGeminiProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }
 
@@ -1659,6 +1666,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("UNAVAILABLE".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );

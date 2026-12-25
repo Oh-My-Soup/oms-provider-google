@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use oms_contracts::ProviderAccountAffinity;
 use oms_provider_support::{
-    retry::{HARD_MAX_DELAY, parse_retry_after, parse_retry_after_ms},
+    retry::{HARD_MAX_DELAY, parse_retry_after_headers},
     scrub_error_label, scrub_error_message,
 };
 use serde_json::Value;
@@ -775,17 +775,8 @@ fn infer_unit_from_quota_id(quota_id: Option<&str>, quota_metric: Option<&str>) 
 }
 
 fn parse_retry_delay_ms(headers: &BTreeMap<String, String>, now_unix_ms: u64) -> Option<u64> {
-    let from_ms = find_header(headers, &["retry-after-ms"])
-        .and_then(|val| parse_retry_after_ms(val, HARD_MAX_DELAY))
-        .map(duration_to_u64_ms);
-    let from_std = find_header(headers, &["retry-after"])
-        .and_then(|val| parse_retry_after(val, now_unix_ms, HARD_MAX_DELAY))
-        .map(duration_to_u64_ms);
-    match (from_ms, from_std) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (Some(delay), None) | (None, Some(delay)) => Some(delay),
-        (None, None) => None,
-    }
+    parse_retry_after_headers(headers, now_unix_ms)
+        .map(|delay| duration_to_u64_ms(delay.min(HARD_MAX_DELAY)))
 }
 
 fn find_header<'a>(headers: &'a BTreeMap<String, String>, names: &[&str]) -> Option<&'a str> {

@@ -33,10 +33,15 @@
 //! - **Brokered Quota & Rate-Limit Snapshots (`quota.rs`)**: Exposes [`GoogleQuotaFetcher`] and
 //!   passive HTTP header / `429 QuotaFailure` capture for `oms usage` and `/usage`.
 //! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks
-//!   fail-closed via [`oms_provider_support::media::resolve_and_encode_image_ref`] into native
-//!   Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts.
-//! - **Canonical `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
-//!   mapping `SamplingParams`, `ServiceTier`, and `CacheRetention` / validated `cachedContent`.
+//!   into native Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts within a 16 MiB
+//!   per-request base64 byte budget (newest first, leaving headroom below Google's 20 MB inline
+//!   request limit), degrading unavailable, oversized, empty, unsupported MIME (`image/gif`,
+//!   etc.), or unconfigured-resolver references to `[image_ref: ...]` placeholder text while
+//!   keeping non-content-addressed refs and digest mismatches fail-closed.
+//! - **Per-Request `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//!   mapping `SamplingParams` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`)
+//!   into `generationConfig` (enforcing Gemini's 5-stop-sequence limit), `ServiceTier` onto
+//!   `serviceTier`, and `CacheRetention` / validated `cachedContent`.
 //! - **Safety / Recitation / Prompt-Block Isolation**: Isolates `SAFETY`, `RECITATION`,
 //!   `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
 //!   `ProviderEvent::RefusalDiagnostic` rather than canonical user-visible replay.
@@ -46,6 +51,7 @@
 pub mod config;
 pub mod encode;
 pub mod error;
+pub mod model_rules;
 pub mod parse;
 pub mod provider;
 pub mod quota;
@@ -58,19 +64,23 @@ pub use config::{
     GOOGLE_GEMINI_API_FAMILY, GoogleAuthMode, GoogleGeminiConfig, GoogleThinkingConfig,
     GoogleThinkingLevel, LogicalCallIdAllocator, MAX_API_BASE_URL_LEN, MAX_CACHED_CONTENT_NAME_LEN,
     MAX_MODEL_ID_LEN, PROVIDER_MODULE_ID, PROVIDER_VERSION, RetryPolicy, StaticEpochProvider,
-    SystemClock, model_family, resolve_google_endpoint, validate_cached_content_name,
-    validate_model_id,
+    SystemClock, default_google_retry_policy, model_family, resolve_google_endpoint,
+    validate_cached_content_name, validate_model_id,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, EncodedImageBlock,
     ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver, InMemoryContributionResolver,
-    InMemoryImagePayloadResolver, MAX_INLINE_IMAGE_BYTES, compute_projection_digest,
-    effective_cache_retention, effective_model, effective_service_tier,
-    encode_function_declaration, encode_generate_content_request,
-    encode_generate_content_request_with_options, encode_service_tier, encode_tool_outcome,
-    validate_image_media_type,
+    InMemoryImagePayloadResolver, MAX_GOOGLE_STOP_SEQUENCES, MAX_INLINE_IMAGE_BYTES,
+    MAX_TOTAL_INLINE_IMAGE_BYTES, compute_projection_digest, effective_cache_retention,
+    effective_model, effective_service_tier, encode_function_declaration,
+    encode_generate_content_request, encode_generate_content_request_with_options,
+    encode_service_tier, encode_tool_outcome, validate_image_media_type,
 };
 pub use error::{GoogleError, MalformedCorrelationKind};
+pub use model_rules::{
+    GoogleModelCapabilities, MODEL_RULES, model_capabilities,
+    model_supports_function_response_parts,
+};
 pub use parse::{
     GoogleStreamGuardsConfig, GoogleStreamHooks, HarmonyLeakHook, MAX_SSE_BODY_BYTES,
     MAX_SSE_LINE_BYTES, ParseContext, StreamHealEvent, StreamHealHook, ThinkingLoopEvent,

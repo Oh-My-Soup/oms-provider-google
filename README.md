@@ -21,6 +21,12 @@ Set one key or token. The first one set wins, in this order.
 
 Thought signatures are sent back only to the same endpoint, account and model family. After a switch to another model, older signatures are left out.
 
+## Behavior
+
+- **Pre-delta retries**: Transient HTTP failures (`408`, `424`, `429`, `500`, `502`, `503`, `504`, `529`), pre-delta connection losses, transient in-band stream errors, premature stream EOF before `finishReason`, and benign empty `STOP` completions retry automatically within `GoogleGeminiConfig::retry_policy` strictly before any observable output delta is emitted. Retry delays honor `Retry-After` / `retry-after-ms` headers and `google.rpc.RetryInfo` `retryDelay` fields from both HTTP and in-stream JSON error objects; request timeouts (`TimedOut`) fail immediately without retrying. With retries enabled, a turn can wait across multiple backoff intervals up to `retry_policy.max_total_wait()` (default 120 s) in addition to `timeout_ms`.
+- **Inline images**: When an `ImagePayloadResolver` is attached, `image/png`, `image/jpeg`, and `image/webp` blocks are validated against `blob:sha256:` digests and encoded as Gemini `inlineData` parts within a 16 MiB per-request base64 byte cap (newest images first, leaving > 3.2 MB of text/JSON headroom beneath Google's 20 MB inline `generateContent` request limit). When no resolver is configured, or when an image has an unsupported media type (such as `image/gif` or legacy `application/octet-stream`), is empty, missing, oversized, or older than the per-request budget, it falls back to `[image_ref: ...]` placeholder text; non-content-addressed refs and SHA-256 digest mismatches fail closed. Gemini 3+ models attach tool-result images in `functionResponse.parts`; older models deliver labeled tool-result images in a separate follow-up `user` turn.
+- **Request options**: `SamplingParams` map to `generationConfig` (rejecting more than 5 stop sequences fail-closed), `ServiceTier` maps `Fast`/`UltraFast` to `"priority"` and `Slow` to `"flex"`, and `cachedContent` is preserved as configured.
+
 ## Permissions
 
 - Network: `https://generativelanguage.googleapis.com`

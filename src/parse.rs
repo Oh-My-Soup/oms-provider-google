@@ -4,6 +4,7 @@
 //! RFC-0001 B4 native function-call correlation validation.
 
 mod finalize;
+mod finish;
 mod guards;
 mod pieces;
 mod stream;
@@ -13,15 +14,15 @@ use std::collections::VecDeque;
 use oms_contracts::{
     ContentDigest, ProviderEvent, ProviderTurnResult, ReplayCompatibilityKey, TokenUsage, TurnId,
 };
+use oms_provider_support::EventGate;
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-pub(crate) use self::stream::GenerateContentStreamParser;
+pub(crate) use self::stream::{GenerateContentStreamParser, StreamFinishError};
 use self::{
-    finalize::{
-        is_safety_or_refusal_finish_reason, parse_usage_metadata, prepare_turn_finalization,
-    },
+    finalize::finalize_turn,
+    finish::{is_safety_or_refusal_finish_reason, parse_usage_metadata},
     guards::{HealedEmitOrder, StreamGuardState},
     pieces::{
         ExplicitIdField, PartState, TextPiece, ThoughtOrigin, join_pieces, pieces_to_segments,
@@ -90,7 +91,6 @@ impl HealerTailOwnership {
 #[derive(Debug, Default)]
 pub(super) struct StreamAccumulator {
     pub(super) acknowledged: bool,
-    pub(super) emitted_any_delta: bool,
     pub(super) response_id: Option<String>,
     pub(super) finish_reason: Option<String>,
     pub(super) prompt_block_reason: Option<String>,
@@ -124,7 +124,7 @@ impl StreamAccumulator {
     }
 
     /// Whether this response must be isolated as a prompt block or safety/refusal/malformed
-    /// termination in [`prepare_turn_finalization`].
+    /// termination in [`finalize_turn`].
     pub(super) fn is_isolated_response(&self) -> bool {
         self.prompt_block_reason.is_some()
             || self
@@ -134,36 +134,12 @@ impl StreamAccumulator {
     }
 }
 
-/// Validated turn result with deferred terminal [`ProviderEvent`]s held until the retry loop
-/// decides whether to commit this attempt or discard a benign empty completion (`R9`, `R13`).
-#[derive(Debug)]
-pub(crate) struct PendingTurnFinalization {
-    pub(crate) result: ProviderTurnResult,
-    pub(crate) emitted_any_delta: bool,
-    pub(super) pending_events: Vec<ProviderEvent>,
-}
-
-impl PendingTurnFinalization {
-    /// Emit all deferred terminal events (`RequestAcknowledged` if not already emitted,
-    /// `RefusalDiagnostic` / `ToolCallProposed`, `UsageUpdate`, `ReplayAttachmentProduced`, and
-    /// `Completed`) and return the finalized [`ProviderTurnResult`].
-    pub(crate) async fn commit(
-        self,
-        event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> Result<ProviderTurnResult, GoogleError> {
-        for event in self.pending_events {
-            send_event(event_tx, event).await?;
-        }
-        Ok(self.result)
-    }
-}
-
 async fn process_sse_data(
     data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<bool, GoogleError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -176,7 +152,7 @@ async fn process_sse_data(
     let chunk: Value = serde_json::from_str(trimmed).map_err(|error| {
         GoogleError::MalformedResponse(format!("invalid Gemini SSE JSON chunk: {error}"))
     })?;
-    ingest_chunk(acc, &chunk, ctx, id_alloc, event_tx).await?;
+    ingest_chunk(acc, &chunk, ctx, id_alloc, gate).await?;
     Ok(false)
 }
 
@@ -212,29 +188,28 @@ pub async fn parse_generate_content_body_with_guards(
     hooks: GoogleStreamHooks,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
-    parse_generate_content_body_pending(
+    let mut gate = EventGate::passthrough(event_tx);
+    parse_generate_content_body_with_gate(
         json_bytes,
         ctx,
         id_alloc,
         replay_store,
         guards,
         hooks,
-        event_tx,
+        &mut gate,
     )
-    .await?
-    .commit(event_tx)
     .await
 }
 
-pub(crate) async fn parse_generate_content_body_pending(
+pub(crate) async fn parse_generate_content_body_with_gate(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
     guards: GoogleStreamGuardsConfig,
     hooks: GoogleStreamHooks,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<PendingTurnFinalization, GoogleError> {
+    gate: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, GoogleError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(GoogleError::MalformedResponse(format!(
             "Google Gemini JSON body length {} exceeds maximum allowed {} bytes",
@@ -271,17 +246,17 @@ pub(crate) async fn parse_generate_content_body_pending(
             ingest_chunk_metadata(&mut acc, chunk)?;
         }
         if acc.is_isolated_response() {
-            return prepare_turn_finalization(acc, ctx, replay_store);
+            return finalize_turn(acc, ctx, replay_store, gate).await;
         }
     }
 
     let mut acc = StreamAccumulator::with_guards(guards, hooks);
     for chunk in chunks {
-        ingest_chunk(&mut acc, chunk, ctx, id_alloc, event_tx).await?;
+        ingest_chunk(&mut acc, chunk, ctx, id_alloc, gate).await?;
     }
 
-    finish_stream_guards(&mut acc, ctx, event_tx).await?;
-    prepare_turn_finalization(acc, ctx, replay_store)
+    finish_stream_guards(&mut acc, ctx, gate).await?;
+    finalize_turn(acc, ctx, replay_store, gate).await
 }
 
 fn is_isolated_json_chunks(chunks: &[Value]) -> bool {
@@ -323,7 +298,12 @@ fn ingest_chunk_metadata(acc: &mut StreamAccumulator, chunk: &Value) -> Result<(
     // Top-level or in-band error object.
     if let Some(err_obj) = chunk.get("error").filter(|error| !error.is_null()) {
         let (code, message) = ERROR_FORMAT.read_error(Some(err_obj), "Google Gemini API error");
-        return Err(GoogleError::ProviderResponseFailed { code, message });
+        let retry_after = crate::provider::parse_google_retry_delay_value(chunk);
+        return Err(GoogleError::ProviderResponseFailed {
+            code,
+            message,
+            retry_after,
+        });
     }
 
     if let Some(resp_id) = chunk
@@ -374,9 +354,10 @@ async fn ingest_chunk(
     chunk: &Value,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     ingest_chunk_metadata(acc, chunk)?;
+    ensure_acknowledged(acc, ctx, gate).await?;
     if acc.is_isolated_response() {
         return Ok(());
     }
@@ -390,7 +371,7 @@ async fn ingest_chunk(
         .and_then(Value::as_array)
     {
         for (part_idx, part) in parts_arr.iter().enumerate() {
-            ingest_part(acc, part, part_idx == 0, ctx, id_alloc, event_tx).await?;
+            ingest_part(acc, part, part_idx == 0, ctx, id_alloc, gate).await?;
         }
     }
 
@@ -403,7 +384,7 @@ async fn ingest_part(
     allow_coalesce: bool,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     let thought_sig = part
         .get("thoughtSignature")
@@ -413,7 +394,7 @@ async fn ingest_part(
 
     // 1. `functionCall` part
     if let Some(fc) = part.get("functionCall") {
-        flush_text_healer(acc, ctx, event_tx).await?;
+        flush_text_healer(acc, ctx, gate).await?;
 
         let logical_call_id = id_alloc.allocate()?;
         let call_ordinal = acc.next_call_ordinal;
@@ -442,16 +423,14 @@ async fn ingest_part(
 
         if let Ok(args_str) = serde_json::to_string(&arguments_json) {
             if !args_str.is_empty() && args_str != "{}" {
-                ensure_acknowledged(acc, ctx, event_tx).await?;
-                send_event(
-                    event_tx,
+                send_gate_event(
+                    gate,
                     ProviderEvent::ToolCallArgumentsDelta {
                         logical_call_id,
                         delta_json: args_str,
                     },
                 )
                 .await?;
-                acc.emitted_any_delta = true;
             }
         }
 
@@ -469,7 +448,7 @@ async fn ingest_part(
     // 2. `thought: true` part (reasoning summary and/or signature-only thought part!)
     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
     if is_thought {
-        flush_text_healer(acc, ctx, event_tx).await?;
+        flush_text_healer(acc, ctx, gate).await?;
 
         if !can_continue_thought_scanner(
             acc.parts.last(),
@@ -484,15 +463,13 @@ async fn ingest_part(
         acc.guards.observe_reasoning(piece)?;
 
         if !piece.is_empty() {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
-            send_event(
-                event_tx,
+            send_gate_event(
+                gate,
                 ProviderEvent::ReasoningDelta {
                     delta: piece.to_owned(),
                 },
             )
             .await?;
-            acc.emitted_any_delta = true;
         }
 
         append_thought_part(
@@ -524,7 +501,7 @@ async fn ingest_part(
         let starts_after_signed_text =
             acc.active_text_signature.is_some() && thought_sig.is_none() && !piece.is_empty();
         if !allow_coalesce || sig_conflicts {
-            flush_text_healer(acc, ctx, event_tx).await?;
+            flush_text_healer(acc, ctx, gate).await?;
             acc.text_coalesce_state = TextCoalesceState::StartNewPart;
         } else if starts_after_signed_text {
             // Preserve active `StreamMarkupHealer` state mid-stream across signed->unsigned
@@ -592,18 +569,11 @@ async fn ingest_part(
                         drain_trailing_empty_signatures(acc, effective_allow_coalesce);
                     let sig = effective_sig.take();
                     emitted_signed_text = sig.is_some();
-                    emit_text_delta(
-                        acc,
-                        guarded.chunk.text_delta,
-                        sig,
-                        coalesce_text,
-                        ctx,
-                        event_tx,
-                    )
-                    .await?;
+                    emit_text_delta(acc, guarded.chunk.text_delta, sig, coalesce_text, ctx, gate)
+                        .await?;
                 }
                 if has_thinking {
-                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, event_tx)
+                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, gate)
                         .await?;
                     emitted_signed_text = false;
                 }
@@ -613,7 +583,7 @@ async fn ingest_part(
             }
             HealedEmitOrder::ThinkingThenText => {
                 if has_thinking {
-                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, event_tx)
+                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, gate)
                         .await?;
                 }
                 if has_text {
@@ -623,15 +593,8 @@ async fn ingest_part(
                     );
                     let sig = effective_sig.take();
                     emitted_signed_text = sig.is_some();
-                    emit_text_delta(
-                        acc,
-                        guarded.chunk.text_delta,
-                        sig,
-                        coalesce_text,
-                        ctx,
-                        event_tx,
-                    )
-                    .await?;
+                    emit_text_delta(acc, guarded.chunk.text_delta, sig, coalesce_text, ctx, gate)
+                        .await?;
                 } else if !acc.guards.has_pending_healer_state() {
                     let _ = drain_trailing_empty_signatures(
                         acc,
@@ -663,12 +626,12 @@ async fn ingest_part(
 pub(super) async fn finish_stream_guards(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     if acc.is_isolated_response() {
         return Ok(());
     }
-    flush_text_healer(acc, ctx, event_tx).await?;
+    flush_text_healer(acc, ctx, gate).await?;
     acc.guards.finish_loop_detector()?;
     Ok(())
 }
@@ -676,7 +639,7 @@ pub(super) async fn finish_stream_guards(
 async fn flush_text_healer(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     let tail = acc.guards.flush_text()?;
     let mut pending_sig = acc.pending_text_signature.take();
@@ -687,7 +650,7 @@ async fn flush_text_healer(
 
     let emitted_thinking = !tail.thinking_delta.is_empty();
     if emitted_thinking {
-        emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, event_tx).await?;
+        emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, gate).await?;
     }
     let emitted_text = !tail.text_delta.is_empty();
     if emitted_text {
@@ -705,15 +668,14 @@ async fn flush_text_healer(
                         == active_sig.as_deref()
             );
         if can_extend_signed_piece {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
-            send_event(
-                event_tx,
+            ensure_acknowledged(acc, ctx, gate).await?;
+            send_gate_event(
+                gate,
                 ProviderEvent::TextDelta {
                     delta: tail.text_delta.clone(),
                 },
             )
             .await?;
-            acc.emitted_any_delta = true;
             if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
                 if let Some(last_piece) = pieces.last_mut() {
                     last_piece.text.push_str(&tail.text_delta);
@@ -727,7 +689,7 @@ async fn flush_text_healer(
                 pending_sig.take(),
                 flush_allow_coalesce && !emitted_thinking,
                 ctx,
-                event_tx,
+                gate,
             )
             .await?;
         }
@@ -763,20 +725,19 @@ async fn emit_healed_thinking_delta(
     acc: &mut StreamAccumulator,
     delta: String,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     if delta.is_empty() {
         return Ok(());
     }
-    ensure_acknowledged(acc, ctx, event_tx).await?;
-    send_event(
-        event_tx,
+    ensure_acknowledged(acc, ctx, gate).await?;
+    send_gate_event(
+        gate,
         ProviderEvent::ReasoningDelta {
             delta: delta.clone(),
         },
     )
     .await?;
-    acc.emitted_any_delta = true;
     append_thought_part(acc, &delta, None, ThoughtOrigin::Healed, true);
     Ok(())
 }
@@ -787,20 +748,19 @@ async fn emit_text_delta(
     thought_sig: Option<String>,
     allow_coalesce: bool,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     if delta.is_empty() {
         return Ok(());
     }
-    ensure_acknowledged(acc, ctx, event_tx).await?;
-    send_event(
-        event_tx,
+    ensure_acknowledged(acc, ctx, gate).await?;
+    send_gate_event(
+        gate,
         ProviderEvent::TextDelta {
             delta: delta.clone(),
         },
     )
     .await?;
-    acc.emitted_any_delta = true;
     append_text_part(acc, &delta, thought_sig, allow_coalesce);
     Ok(())
 }
@@ -892,15 +852,15 @@ fn append_text_part(
     }
 }
 
-async fn ensure_acknowledged(
+pub(super) async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        send_event(
-            event_tx,
+        send_gate_event(
+            gate,
             ProviderEvent::RequestAcknowledged {
                 response_id: acc.response_id.clone(),
                 acknowledged_at_unix_ms: ctx.now_unix_ms,
@@ -911,12 +871,11 @@ async fn ensure_acknowledged(
     Ok(())
 }
 
-async fn send_event(
-    event_tx: &mpsc::Sender<ProviderEvent>,
+pub(super) async fn send_gate_event(
+    gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), GoogleError> {
-    event_tx
-        .send(event)
+    gate.send(event)
         .await
         .map_err(|_| GoogleError::StreamReceiverClosed)
 }

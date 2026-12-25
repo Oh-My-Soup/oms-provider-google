@@ -6,14 +6,17 @@ use std::collections::HashMap;
 use oms_contracts::{
     ContentBlock, ExecutionOwner, LogicalCallId, ModuleId, PROVIDER_ATTACHMENT_VERSION,
     ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
-    ReplayMode, TokenUsage, ToolCallSpec,
+    ReplayMode, ToolCallSpec,
 };
-use oms_provider_support::scrub_error_label;
-use serde_json::Value;
+use oms_provider_support::{EventGate, scrub_error_label};
 
 use super::{
-    ExplicitIdField, ParseContext, PartState, PendingTurnFinalization, StreamAccumulator,
-    join_pieces, pieces_to_segments,
+    ExplicitIdField, ParseContext, PartState, StreamAccumulator, ensure_acknowledged,
+    finish::{
+        aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
+        is_safety_or_refusal_finish_reason,
+    },
+    join_pieces, pieces_to_segments, send_gate_event,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -24,21 +27,15 @@ use crate::{
     },
 };
 
-pub(super) fn prepare_turn_finalization(
-    acc: StreamAccumulator,
+pub(super) async fn finalize_turn(
+    mut acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<PendingTurnFinalization, GoogleError> {
+    gate: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, GoogleError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
-    let emitted_any_delta = acc.emitted_any_delta;
-    let mut pending_events = Vec::new();
-    if !acc.acknowledged {
-        pending_events.push(ProviderEvent::RequestAcknowledged {
-            response_id: acc.response_id.clone(),
-            acknowledged_at_unix_ms: ctx.now_unix_ms,
-        });
-    }
+    ensure_acknowledged(&mut acc, ctx, gate).await?;
 
     // ------------------------------------------------------------------------
     // Safety / Recitation / Prompt-Block / Malformed-Function-Call Isolation:
@@ -56,12 +53,16 @@ pub(super) fn prepare_turn_finalization(
                 |detail| format!("Prompt blocked ({block_reason}): {detail}"),
             );
 
-        pending_events.push(ProviderEvent::RefusalDiagnostic {
-            message: msg,
-            provider_code: Some(block_reason.clone()),
-        });
+        send_gate_event(
+            gate,
+            ProviderEvent::RefusalDiagnostic {
+                message: msg,
+                provider_code: Some(block_reason.clone()),
+            },
+        )
+        .await?;
         if has_usage {
-            pending_events.push(ProviderEvent::UsageUpdate(usage));
+            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -73,23 +74,23 @@ pub(super) fn prepare_turn_finalization(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        pending_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(PendingTurnFinalization {
-            result,
-            emitted_any_delta,
-            pending_events,
-        });
+        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     if let Some(ref reason) = acc.finish_reason {
         if is_safety_or_refusal_finish_reason(reason) {
             let msg = format!("Gemini response isolated due to finishReason={reason}");
-            pending_events.push(ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: Some(reason.clone()),
-            });
+            send_gate_event(
+                gate,
+                ProviderEvent::RefusalDiagnostic {
+                    message: msg,
+                    provider_code: Some(reason.clone()),
+                },
+            )
+            .await?;
             if has_usage {
-                pending_events.push(ProviderEvent::UsageUpdate(usage));
+                send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
             }
 
             let finish_reason = if is_malformed_finish_reason(reason) {
@@ -107,12 +108,8 @@ pub(super) fn prepare_turn_finalization(
                 replay_attachments: Vec::new(),
                 continuation: None,
             };
-            pending_events.push(ProviderEvent::Completed(result.clone()));
-            return Ok(PendingTurnFinalization {
-                result,
-                emitted_any_delta,
-                pending_events,
-            });
+            send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+            return Ok(result);
         }
     }
 
@@ -143,7 +140,7 @@ pub(super) fn prepare_turn_finalization(
         }
 
         if has_usage {
-            pending_events.push(ProviderEvent::UsageUpdate(usage));
+            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -155,12 +152,8 @@ pub(super) fn prepare_turn_finalization(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        pending_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(PendingTurnFinalization {
-            result,
-            emitted_any_delta,
-            pending_events,
-        });
+        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     // ------------------------------------------------------------------------
@@ -293,13 +286,13 @@ pub(super) fn prepare_turn_finalization(
         part_index = part_index.saturating_add(usize::from(is_sent_back));
     }
 
-    // Batch passed B4 validation cleanly: queue ToolCallProposed in canonical order.
+    // Batch passed B4 validation cleanly: emit ToolCallProposed in canonical order.
     for spec in &tool_calls {
-        pending_events.push(ProviderEvent::ToolCallProposed(spec.clone()));
+        send_gate_event(gate, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
     if has_usage {
-        pending_events.push(ProviderEvent::UsageUpdate(usage));
+        send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     let replay_attachments = build_replay_attachments(
@@ -310,7 +303,7 @@ pub(super) fn prepare_turn_finalization(
         replay_store,
     )?;
     for att in &replay_attachments {
-        pending_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
+        send_gate_event(gate, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
@@ -325,12 +318,8 @@ pub(super) fn prepare_turn_finalization(
         continuation: None,
     };
 
-    pending_events.push(ProviderEvent::Completed(result.clone()));
-    Ok(PendingTurnFinalization {
-        result,
-        emitted_any_delta,
-        pending_events,
-    })
+    send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
+    Ok(result)
 }
 
 /// Strictly enforce RFC-0001 B4 on all `functionCall` parts in the batch:
@@ -486,141 +475,4 @@ fn build_replay_attachments(
     }
 
     Ok(attachments)
-}
-
-pub(super) fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "SAFETY"
-            | "RECITATION"
-            | "PROHIBITED_CONTENT"
-            | "BLOCKLIST"
-            | "SPII"
-            | "IMAGE_SAFETY"
-            | "IMAGE_RECITATION"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "MALFORMED_FUNCTION_CALL"
-            | "MALFORMED_RESPONSE"
-            | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-fn is_malformed_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-/// Non-normal Gemini termination reasons (other than safety/refusal/malformed isolation)
-/// that must never propose or execute tool calls or produce replay attachments.
-fn aborted_finish_reason(finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
-    match finish_reason? {
-        "STOP" | "MAX_TOKENS" | "CONTINUATION" => None,
-        reason if is_safety_or_refusal_finish_reason(reason) => None,
-        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
-        // means that the reply was broken off.
-        _ => Some(ProviderFinishReason::Error),
-    }
-}
-
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    finish_reason: Option<&str>,
-) -> ProviderFinishReason {
-    if let Some(reason) = finish_reason {
-        if is_malformed_finish_reason(reason) {
-            return ProviderFinishReason::Error;
-        }
-        if is_safety_or_refusal_finish_reason(reason) {
-            return ProviderFinishReason::ContentFilter;
-        }
-    }
-    if let Some(aborted) = aborted_finish_reason(finish_reason) {
-        return aborted;
-    }
-    if has_host_tool_calls {
-        return ProviderFinishReason::ToolCalls;
-    }
-    match finish_reason {
-        Some("STOP") | None => ProviderFinishReason::Stop,
-        Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
-        // means that the reply was broken off.
-        Some(_) => ProviderFinishReason::Error,
-    }
-}
-
-pub(super) fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
-    if !val.is_object() {
-        return None;
-    }
-    let candidates = val
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thoughts = val
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = val
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let prompt = val
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| total.saturating_sub(candidates.saturating_add(thoughts)));
-    let cached = val
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(prompt);
-
-    Some(TokenUsage {
-        input_tokens: prompt,
-        output_tokens: candidates.saturating_add(thoughts),
-        cached_input_tokens: cached,
-        reasoning_tokens: thoughts,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use oms_contracts::ProviderFinishReason::{
-        self, ContentFilter, Error, Length, Stop, ToolCalls,
-    };
-
-    use super::determine_finish_reason;
-
-    #[test]
-    fn determine_finish_reason_gates_tool_calls_on_finish_reason() {
-        let cases: &[(Option<&str>, ProviderFinishReason, ProviderFinishReason)] = &[
-            (None, ToolCalls, Stop),
-            (Some("STOP"), ToolCalls, Stop),
-            (Some("MAX_TOKENS"), ToolCalls, Length),
-            (Some("CONTINUATION"), ToolCalls, Length),
-            (Some("OTHER"), Error, Error),
-            (Some("LANGUAGE"), Error, Error),
-            (Some("TOO_MANY_TOOL_CALLS"), Error, Error),
-            (Some("UNKNOWN_REASON"), Error, Error),
-            (Some(""), Error, Error),
-            (Some("SAFETY"), ContentFilter, ContentFilter),
-            (Some("RECITATION"), ContentFilter, ContentFilter),
-            (Some("MALFORMED_FUNCTION_CALL"), Error, Error),
-            (Some("UNEXPECTED_TOOL_CALL"), Error, Error),
-        ];
-        for &(reason, expected_with_tools, expected_without_tools) in cases {
-            assert_eq!(
-                determine_finish_reason(true, reason),
-                expected_with_tools,
-                "has_host_tool_calls=true finish_reason={reason:?}"
-            );
-            assert_eq!(
-                determine_finish_reason(false, reason),
-                expected_without_tools,
-                "has_host_tool_calls=false finish_reason={reason:?}"
-            );
-        }
-    }
 }

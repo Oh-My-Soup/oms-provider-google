@@ -17,6 +17,7 @@ mod time;
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use oms_contracts::{CredentialScope, HttpBrokerRequest, ProviderAccountAffinity};
+use oms_provider_support::retry::{RetryableHttpOutcome, classify_http_response};
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -426,10 +427,23 @@ impl GoogleQuotaFetcher {
                 }
             }
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.body);
+            let (retryable, retry_after) =
+                match classify_http_response(status, &response.headers, now_ms) {
+                    RetryableHttpOutcome::Retryable { retry_after, .. } => (
+                        true,
+                        retry_after
+                            .or_else(|| crate::provider::parse_google_retry_delay(&response.body)),
+                    ),
+                    RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
+                        (false, None)
+                    }
+                };
             return Err(GoogleError::HttpStatus {
                 status,
                 provider_code,
                 body_excerpt,
+                retryable,
+                retry_after,
             });
         }
 
