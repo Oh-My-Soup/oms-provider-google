@@ -477,7 +477,7 @@ fn build_replay_attachments(
     Ok(attachments)
 }
 
-fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
+pub(super) fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
     matches!(
         reason,
         "SAFETY"

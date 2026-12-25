@@ -17,7 +17,9 @@ use tokio::sync::mpsc;
 
 pub(crate) use self::stream::GenerateContentStreamParser;
 use self::{
-    finalize::{parse_usage_metadata, prepare_turn_finalization},
+    finalize::{
+        is_safety_or_refusal_finish_reason, parse_usage_metadata, prepare_turn_finalization,
+    },
     guards::{HealedEmitOrder, StreamGuardState},
 };
 pub use self::{
@@ -131,6 +133,16 @@ impl StreamAccumulator {
     /// Whether the last chunk of a reply has arrived.
     pub(super) const fn has_end_marker(&self) -> bool {
         self.finish_reason.is_some() || self.prompt_block_reason.is_some()
+    }
+
+    /// Whether this response must be isolated as a prompt block or safety/refusal/malformed
+    /// termination in [`prepare_turn_finalization`].
+    pub(super) fn is_isolated_response(&self) -> bool {
+        self.prompt_block_reason.is_some()
+            || self
+                .finish_reason
+                .as_deref()
+                .is_some_and(is_safety_or_refusal_finish_reason)
     }
 }
 
@@ -246,40 +258,73 @@ pub(crate) async fn parse_generate_content_body_pending(
         GoogleError::MalformedResponse(format!("invalid Gemini JSON response body: {error}"))
     })?;
 
-    let mut acc = StreamAccumulator::with_guards(guards, hooks);
-    match &payload {
-        Value::Object(_) => {
-            ingest_chunk(&mut acc, &payload, ctx, id_alloc, event_tx).await?;
-        }
-        Value::Array(chunks) => {
-            for chunk in chunks {
-                ingest_chunk(&mut acc, chunk, ctx, id_alloc, event_tx).await?;
-            }
-        }
+    let chunks: &[Value] = match &payload {
+        Value::Object(_) => std::slice::from_ref(&payload),
+        Value::Array(chunks) => chunks.as_slice(),
         _ => {
             return Err(GoogleError::MalformedResponse(
                 "expected JSON object or array for Gemini response".to_owned(),
             ));
         }
-    }
+    };
 
-    if !acc.seen_any_chunk {
+    if chunks.is_empty() {
         return Err(GoogleError::MalformedResponse(
             "Gemini JSON response contained zero chunks".to_owned(),
         ));
+    }
+
+    if is_isolated_json_chunks(chunks) {
+        let mut acc = StreamAccumulator::with_guards(
+            GoogleStreamGuardsConfig::disabled(),
+            GoogleStreamHooks::default(),
+        );
+        for chunk in chunks {
+            ingest_chunk_metadata(&mut acc, chunk)?;
+        }
+        if acc.is_isolated_response() {
+            return prepare_turn_finalization(acc, ctx, replay_store);
+        }
+    }
+
+    let mut acc = StreamAccumulator::with_guards(guards, hooks);
+    for chunk in chunks {
+        ingest_chunk(&mut acc, chunk, ctx, id_alloc, event_tx).await?;
     }
 
     finish_stream_guards(&mut acc, ctx, event_tx).await?;
     prepare_turn_finalization(acc, ctx, replay_store)
 }
 
-async fn ingest_chunk(
-    acc: &mut StreamAccumulator,
-    chunk: &Value,
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<(), GoogleError> {
+fn is_isolated_json_chunks(chunks: &[Value]) -> bool {
+    let mut prompt_blocked = false;
+    let mut last_finish_reason: Option<&str> = None;
+
+    for chunk in chunks {
+        if chunk
+            .get("promptFeedback")
+            .and_then(|pf| pf.get("blockReason"))
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty() && text != "BLOCK_REASON_UNSPECIFIED")
+        {
+            prompt_blocked = true;
+        }
+        if let Some(reason) = chunk
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|candidate| candidate.get("finishReason"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
+        {
+            last_finish_reason = Some(reason);
+        }
+    }
+
+    prompt_blocked || last_finish_reason.is_some_and(is_safety_or_refusal_finish_reason)
+}
+
+fn ingest_chunk_metadata(acc: &mut StreamAccumulator, chunk: &Value) -> Result<(), GoogleError> {
     if !chunk.is_object() {
         return Err(GoogleError::MalformedResponse(
             "expected Gemini response chunk to be a JSON object".to_owned(),
@@ -322,26 +367,42 @@ async fn ingest_chunk(
         }
     }
 
-    // Ingest primary candidate (`candidates[0]`).
-    if let Some(candidate) = chunk
+    if let Some(reason) = chunk
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
+        .and_then(|candidate| candidate.get("finishReason"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
     {
-        if let Some(parts_arr) = candidate
-            .pointer("/content/parts")
-            .and_then(Value::as_array)
-        {
-            for (part_idx, part) in parts_arr.iter().enumerate() {
-                ingest_part(acc, part, part_idx == 0, ctx, id_alloc, event_tx).await?;
-            }
-        }
-        if let Some(reason) = candidate
-            .get("finishReason")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
-        {
-            acc.finish_reason = Some(reason.to_owned());
+        acc.finish_reason = Some(reason.to_owned());
+    }
+
+    Ok(())
+}
+
+async fn ingest_chunk(
+    acc: &mut StreamAccumulator,
+    chunk: &Value,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), GoogleError> {
+    ingest_chunk_metadata(acc, chunk)?;
+    if acc.is_isolated_response() {
+        return Ok(());
+    }
+
+    // Ingest primary candidate (`candidates[0]`).
+    if let Some(parts_arr) = chunk
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|candidate| candidate.pointer("/content/parts"))
+        .and_then(Value::as_array)
+    {
+        for (part_idx, part) in parts_arr.iter().enumerate() {
+            ingest_part(acc, part, part_idx == 0, ctx, id_alloc, event_tx).await?;
         }
     }
 
@@ -482,9 +543,17 @@ async fn ingest_part(
         });
         let starts_after_signed_text =
             last_text_sig.is_some() && thought_sig.is_none() && !piece.is_empty();
-        if !allow_coalesce || sig_conflicts || starts_after_signed_text {
+        if !allow_coalesce || sig_conflicts {
             flush_text_healer(acc, ctx, event_tx).await?;
             acc.text_coalesce_state = TextCoalesceState::StartNewPart;
+        } else if starts_after_signed_text {
+            // Preserve signature isolation (prevent unsigned continuation text from coalescing
+            // onto or inheriting the signature of the preceding signed `PartState::Text`)
+            // without flushing or resetting active `StreamMarkupHealer` state mid-stream.
+            acc.text_coalesce_state = TextCoalesceState::StartNewPart;
+            if !acc.guards.has_pending_healer_state() {
+                acc.active_text_signature = None;
+            }
         }
 
         if let Some(ref incoming_sig) = thought_sig {
@@ -504,10 +573,18 @@ async fn ingest_part(
             return Ok(());
         }
 
+        let had_pending_healer_state = acc.guards.has_pending_healer_state();
         let guarded = acc.guards.push_text(piece)?;
         let mut effective_sig = acc.pending_text_signature.take();
         if let Some(incoming_sig) = thought_sig {
             effective_sig = Some(incoming_sig);
+        }
+
+        if effective_sig.is_none()
+            && (guarded.exited_thinking
+                || (had_pending_healer_state && !acc.guards.has_pending_healer_state()))
+        {
+            acc.active_text_signature = None;
         }
 
         let has_text = !guarded.chunk.text_delta.is_empty();
@@ -568,6 +645,9 @@ pub(super) async fn finish_stream_guards(
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<(), GoogleError> {
+    if acc.is_isolated_response() {
+        return Ok(());
+    }
     flush_text_healer(acc, ctx, event_tx).await?;
     acc.guards.finish_loop_detector()?;
     Ok(())
@@ -748,14 +828,20 @@ fn append_text_part(
             text.push_str(piece);
             if let Some(sig) = thought_sig {
                 *thought_signature = Some(sig);
+            } else if thought_signature.is_none() {
+                acc.active_text_signature = None;
             }
         }
         acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
     } else if !piece.is_empty() || thought_sig.is_some() {
+        let is_unsigned = thought_sig.is_none();
         acc.parts.push(PartState::Text {
             text: piece.to_owned(),
             thought_signature: thought_sig,
         });
+        if is_unsigned {
+            acc.active_text_signature = None;
+        }
         acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
     }
 }

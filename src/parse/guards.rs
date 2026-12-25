@@ -194,6 +194,7 @@ pub(super) enum HealedEmitOrder {
 pub(super) struct GuardedTextOutput {
     pub(super) chunk: StreamHealChunk,
     pub(super) order: HealedEmitOrder,
+    pub(super) exited_thinking: bool,
 }
 
 /// Maximum bytes retained in the rolling Harmony overlap buffer across chunks (`CS-37`).
@@ -475,6 +476,7 @@ impl StreamGuardState {
                     saw_stray_thinking_close: false,
                 },
                 order: HealedEmitOrder::TextThenThinking,
+                exited_thinking: false,
             });
         };
 
@@ -486,6 +488,7 @@ impl StreamGuardState {
         } else {
             HealedEmitOrder::ThinkingThenText
         };
+        let exited_thinking = was_in_thinking && !now_in_thinking;
 
         self.notify_healed(&chunk);
         if !was_in_thinking && (now_in_thinking || !chunk.thinking_delta.is_empty()) {
@@ -495,7 +498,11 @@ impl StreamGuardState {
             self.observe_reasoning(&chunk.thinking_delta)?;
         }
 
-        Ok(GuardedTextOutput { chunk, order })
+        Ok(GuardedTextOutput {
+            chunk,
+            order,
+            exited_thinking,
+        })
     }
 
     /// Whether the active [`StreamMarkupHealer`] holds back lookahead bytes or remains in a
