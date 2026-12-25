@@ -20,14 +20,21 @@ use crate::{
     error::{ERROR_FORMAT, GoogleError, MalformedCorrelationKind},
     replay::{
         GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-        GoogleSignedPartKind, GoogleSignedPartRecord, ReplayPayloadStore, store_verified_payload,
+        GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment, ReplayPayloadStore,
+        store_verified_payload,
     },
 };
 
+mod finish;
 mod stream;
 
 pub(crate) use stream::GenerateContentStreamParser;
 pub use stream::parse_generate_content_stream;
+
+use self::finish::{
+    aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
+    is_safety_or_refusal_finish_reason, parse_usage_metadata,
+};
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Gemini response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,14 +55,18 @@ enum ExplicitIdField {
 }
 
 #[derive(Debug, Clone)]
+struct TextPiece {
+    text: String,
+    thought_signature: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 enum PartState {
     Thought {
-        text: String,
-        thought_signature: Option<String>,
+        pieces: Vec<TextPiece>,
     },
     Text {
-        text: String,
-        thought_signature: Option<String>,
+        pieces: Vec<TextPiece>,
     },
     FunctionCall {
         logical_call_id: LogicalCallId,
@@ -65,6 +76,48 @@ enum PartState {
         arguments_json: Value,
         thought_signature: Option<String>,
     },
+}
+
+fn push_text_piece(pieces: &mut Vec<TextPiece>, piece: &str, thought_sig: Option<String>) {
+    if piece.is_empty() && thought_sig.is_none() {
+        return;
+    }
+    if thought_sig.is_none() {
+        if let Some(last) = pieces
+            .last_mut()
+            .filter(|last| last.thought_signature.is_none())
+        {
+            last.text.push_str(piece);
+            return;
+        }
+    }
+    pieces.push(TextPiece {
+        text: piece.to_owned(),
+        thought_signature: thought_sig,
+    });
+}
+
+fn join_pieces(pieces: &[TextPiece]) -> String {
+    let total_len: usize = pieces.iter().map(|piece| piece.text.len()).sum();
+    let mut joined = String::with_capacity(total_len);
+    for piece in pieces {
+        joined.push_str(&piece.text);
+    }
+    joined
+}
+
+fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<GoogleSignedSegment> {
+    if pieces.len() <= 1 {
+        Vec::new()
+    } else {
+        pieces
+            .iter()
+            .map(|piece| GoogleSignedSegment {
+                text: piece.text.clone(),
+                thought_signature: piece.thought_signature.clone(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -308,33 +361,21 @@ async fn ingest_part(
             .await?;
         }
 
-        // Coalesce consecutive streaming thought deltas into the open Thought part while
-        // retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
-        // within the same chunk or appending unsigned chunks into an already-signed block).
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Thought {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || existing_sig == &thought_sig
-            );
-
-        if can_coalesce {
-            if let Some(PartState::Thought {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
+        // Keep consecutive streamed thought chunks inside one logical Reasoning block while
+        // preserving exact per-piece signature boundaries for replay (only coalescing adjacent
+        // unsigned chunks so signed and unsigned pieces are never merged together).
+        if allow_coalesce {
+            if let Some(PartState::Thought { pieces }) = acc.parts.last_mut() {
+                push_text_piece(pieces, piece, thought_sig);
+                return Ok(());
             }
-        } else {
+        }
+        if !piece.is_empty() || thought_sig.is_some() {
             acc.parts.push(PartState::Thought {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
+                pieces: vec![TextPiece {
+                    text: piece.to_owned(),
+                    thought_signature: thought_sig,
+                }],
             });
         }
         return Ok(());
@@ -352,29 +393,18 @@ async fn ingest_part(
             .await?;
         }
 
-        let can_coalesce = allow_coalesce
-            && matches!(
-                acc.parts.last(),
-                Some(PartState::Text {
-                    thought_signature: existing_sig,
-                    ..
-                }) if existing_sig.is_none() || existing_sig == &thought_sig
-            );
-        if can_coalesce {
-            if let Some(PartState::Text {
-                text,
-                thought_signature,
-            }) = acc.parts.last_mut()
-            {
-                text.push_str(piece);
-                if let Some(sig) = thought_sig {
-                    *thought_signature = Some(sig);
-                }
+        if allow_coalesce {
+            if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
+                push_text_piece(pieces, piece, thought_sig);
+                return Ok(());
             }
-        } else if !piece.is_empty() || thought_sig.is_some() {
+        }
+        if !piece.is_empty() || thought_sig.is_some() {
             acc.parts.push(PartState::Text {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
+                pieces: vec![TextPiece {
+                    text: piece.to_owned(),
+                    thought_signature: thought_sig,
+                }],
             });
         }
     }
@@ -474,18 +504,22 @@ async fn finalize_turn(
         let mut assistant_content: Vec<ContentBlock> = Vec::new();
         for part in acc.parts {
             match part {
-                PartState::Text { text, .. } if !text.is_empty() => {
-                    assistant_content.push(ContentBlock::Text { text });
+                PartState::Text { pieces } => {
+                    let text = join_pieces(&pieces);
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Text { text });
+                    }
                 }
-                PartState::Thought { text, .. } if !text.is_empty() => {
-                    assistant_content.push(ContentBlock::Reasoning {
-                        text,
-                        signature: None,
-                    });
+                PartState::Thought { pieces } => {
+                    let text = join_pieces(&pieces);
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Reasoning {
+                            text,
+                            signature: None,
+                        });
+                    }
                 }
-                PartState::Text { .. }
-                | PartState::Thought { .. }
-                | PartState::FunctionCall { .. } => {}
+                PartState::FunctionCall { .. } => {}
             }
         }
 
@@ -520,54 +554,57 @@ async fn finalize_turn(
 
     let mut part_index = 0usize;
     for part in acc.parts {
-        let is_sent_back = match &part {
-            PartState::Thought {
-                thought_signature, ..
-            } => thought_signature.is_some(),
-            PartState::Text { .. } | PartState::FunctionCall { .. } => true,
-        };
-        match part {
-            PartState::Thought {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
+        let is_sent_back = match part {
+            PartState::Thought { pieces } => {
+                let text = join_pieces(&pieces);
+                let first_sig = pieces
+                    .iter()
+                    .find_map(|piece| piece.thought_signature.clone());
+                let has_sig = first_sig.is_some();
+                if let Some(ref sig) = first_sig {
                     signed_parts.push(GoogleSignedPartRecord {
                         part_index,
                         kind: GoogleSignedPartKind::Thought,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
+                        segments: pieces_to_segments(&pieces),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
                     });
                 }
-                if !text.is_empty() || thought_signature.is_some() {
+                if !text.is_empty() || has_sig {
                     assistant_content.push(ContentBlock::Reasoning {
                         text,
-                        signature: thought_signature,
+                        signature: first_sig,
                     });
                 }
+                has_sig
             }
 
-            PartState::Text {
-                text,
-                thought_signature,
-            } => {
-                if let Some(ref sig) = thought_signature {
+            PartState::Text { pieces } => {
+                let text = join_pieces(&pieces);
+                let first_sig = pieces
+                    .iter()
+                    .find_map(|piece| piece.thought_signature.clone());
+                let has_sig = first_sig.is_some();
+                if let Some(ref sig) = first_sig {
                     signed_parts.push(GoogleSignedPartRecord {
                         part_index,
                         kind: GoogleSignedPartKind::Text,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
+                        segments: pieces_to_segments(&pieces),
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
                     });
                 }
-                if !text.is_empty() {
+                let non_empty = !text.is_empty();
+                if non_empty {
                     assistant_content.push(ContentBlock::Text { text });
                 }
+                non_empty || has_sig
             }
 
             PartState::FunctionCall {
@@ -599,6 +636,7 @@ async fn finalize_turn(
                         kind: GoogleSignedPartKind::FunctionCall,
                         thought_signature: sig,
                         text: None,
+                        segments: Vec::new(),
                         tool_name: Some(raw_name.clone()),
                         provider_call_id: provider_call_id
                             .as_ref()
@@ -626,8 +664,9 @@ async fn finalize_turn(
                 has_host_tool_calls = true;
                 assistant_content.push(ContentBlock::ToolCall(spec.clone()));
                 tool_calls.push(spec);
+                true
             }
-        }
+        };
         part_index += usize::from(is_sent_back);
     }
 
@@ -826,103 +865,6 @@ fn build_replay_attachments(
     Ok(attachments)
 }
 
-fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "SAFETY"
-            | "RECITATION"
-            | "PROHIBITED_CONTENT"
-            | "BLOCKLIST"
-            | "SPII"
-            | "IMAGE_SAFETY"
-            | "IMAGE_RECITATION"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "MALFORMED_FUNCTION_CALL"
-            | "MALFORMED_RESPONSE"
-            | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-fn is_malformed_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-/// Non-normal Gemini termination reasons (other than safety/refusal/malformed isolation)
-/// that must never propose or execute tool calls or produce replay attachments.
-fn aborted_finish_reason(finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
-    match finish_reason? {
-        "STOP" | "MAX_TOKENS" | "CONTINUATION" => None,
-        reason if is_safety_or_refusal_finish_reason(reason) => None,
-        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
-        // means that the reply was broken off.
-        _ => Some(ProviderFinishReason::Error),
-    }
-}
-
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    finish_reason: Option<&str>,
-) -> ProviderFinishReason {
-    if let Some(reason) = finish_reason {
-        if is_malformed_finish_reason(reason) {
-            return ProviderFinishReason::Error;
-        }
-        if is_safety_or_refusal_finish_reason(reason) {
-            return ProviderFinishReason::ContentFilter;
-        }
-    }
-    if let Some(aborted) = aborted_finish_reason(finish_reason) {
-        return aborted;
-    }
-    if has_host_tool_calls {
-        return ProviderFinishReason::ToolCalls;
-    }
-    match finish_reason {
-        Some("STOP") | None => ProviderFinishReason::Stop,
-        Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
-        // means that the reply was broken off.
-        Some(_) => ProviderFinishReason::Error,
-    }
-}
-
-fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
-    if !val.is_object() {
-        return None;
-    }
-    let candidates = val
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thoughts = val
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = val
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let prompt = val
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| total.saturating_sub(candidates.saturating_add(thoughts)));
-    let cached = val
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(prompt);
-
-    Some(TokenUsage {
-        input_tokens: prompt,
-        output_tokens: candidates.saturating_add(thoughts),
-        cached_input_tokens: cached,
-        reasoning_tokens: thoughts,
-    })
-}
-
 async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
@@ -950,44 +892,4 @@ async fn send_event(
         .send(event)
         .await
         .map_err(|_| GoogleError::StreamReceiverClosed)
-}
-
-#[cfg(test)]
-mod tests {
-    use oms_contracts::ProviderFinishReason::{
-        self, ContentFilter, Error, Length, Stop, ToolCalls,
-    };
-
-    use super::determine_finish_reason;
-
-    #[test]
-    fn determine_finish_reason_gates_tool_calls_on_finish_reason() {
-        let cases: &[(Option<&str>, ProviderFinishReason, ProviderFinishReason)] = &[
-            (None, ToolCalls, Stop),
-            (Some("STOP"), ToolCalls, Stop),
-            (Some("MAX_TOKENS"), ToolCalls, Length),
-            (Some("CONTINUATION"), ToolCalls, Length),
-            (Some("OTHER"), Error, Error),
-            (Some("LANGUAGE"), Error, Error),
-            (Some("TOO_MANY_TOOL_CALLS"), Error, Error),
-            (Some("UNKNOWN_REASON"), Error, Error),
-            (Some(""), Error, Error),
-            (Some("SAFETY"), ContentFilter, ContentFilter),
-            (Some("RECITATION"), ContentFilter, ContentFilter),
-            (Some("MALFORMED_FUNCTION_CALL"), Error, Error),
-            (Some("UNEXPECTED_TOOL_CALL"), Error, Error),
-        ];
-        for &(reason, expected_with_tools, expected_without_tools) in cases {
-            assert_eq!(
-                determine_finish_reason(true, reason),
-                expected_with_tools,
-                "has_host_tool_calls=true finish_reason={reason:?}"
-            );
-            assert_eq!(
-                determine_finish_reason(false, reason),
-                expected_without_tools,
-                "has_host_tool_calls=false finish_reason={reason:?}"
-            );
-        }
-    }
 }

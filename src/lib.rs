@@ -52,6 +52,6 @@ pub use parse::{
 pub use provider::GoogleGeminiProvider;
 pub use replay::{
     GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-    GoogleSignedPartKind, GoogleSignedPartRecord, InMemoryReplayPayloadStore, ReplayPayloadStore,
-    load_verified_payload, store_verified_payload,
+    GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment, InMemoryReplayPayloadStore,
+    ReplayPayloadStore, load_verified_payload, store_verified_payload,
 };
