@@ -488,16 +488,21 @@ fn resolve_google_endpoint_for_model(
 }
 
 fn parse_and_validate_api_base_url(raw_base: &str) -> Result<(Url, bool), GoogleError> {
-    let parsed = parse_and_validate_raw_url(raw_base, MAX_API_BASE_URL_LEN, "api_base_url")?;
+    let mut parsed = parse_and_validate_raw_url(raw_base, MAX_API_BASE_URL_LEN, "api_base_url")?;
 
     let is_complete_endpoint = is_complete_endpoint_path(parsed.path());
     if is_complete_endpoint {
         validate_complete_endpoint_path(parsed.path())?;
-    } else if parsed.query().is_some() {
-        return Err(GoogleError::InvalidConfig(
-            "api_base_url must NOT contain query parameters unless targeting a complete GenerateContent endpoint; use SecretHandleId"
-                .to_owned(),
-        ));
+        let trimmed_path = parsed.path().trim_end_matches('/').to_owned();
+        parsed.set_path(&trimmed_path);
+    } else {
+        reject_rpc_method_in_path(parsed.path(), "api_base_url")?;
+        if parsed.query().is_some() {
+            return Err(GoogleError::InvalidConfig(
+                "api_base_url must NOT contain query parameters unless targeting a complete GenerateContent endpoint; use SecretHandleId"
+                    .to_owned(),
+            ));
+        }
     }
 
     Ok((parsed, is_complete_endpoint))
@@ -633,12 +638,30 @@ fn has_path_traversal(path: &str) -> bool {
         || lower.contains("%00")
 }
 
+fn contains_rpc_method(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains(":streamgeneratecontent") || lower.contains(":generatecontent")
+}
+
+fn reject_rpc_method_in_path(path: &str, context: &str) -> Result<(), GoogleError> {
+    if contains_rpc_method(path) {
+        return Err(GoogleError::InvalidConfig(format!(
+            "{context} path must not contain :streamGenerateContent or :generateContent outside the final endpoint segment"
+        )));
+    }
+    Ok(())
+}
+
 fn is_complete_endpoint_path(path: &str) -> bool {
-    path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent")
+    let trimmed = path.trim_end_matches('/');
+    trimmed.ends_with(":streamGenerateContent") || trimmed.ends_with(":generateContent")
 }
 
 fn validate_complete_endpoint_path(path: &str) -> Result<(), GoogleError> {
-    let last_segment = path.rsplit('/').next().unwrap_or("");
+    let trimmed = path.trim_end_matches('/');
+    let (prefix, last_segment) = trimmed
+        .rsplit_once('/')
+        .map_or(("", trimmed), |(prefix, last)| (prefix, last));
     let model_segment = last_segment
         .strip_suffix(":streamGenerateContent")
         .or_else(|| last_segment.strip_suffix(":generateContent"))
@@ -649,6 +672,7 @@ fn validate_complete_endpoint_path(path: &str) -> Result<(), GoogleError> {
             )
         })?;
     let _ = validate_model_id(model_segment)?;
+    reject_rpc_method_in_path(prefix, "complete Google Gemini endpoint URL")?;
     Ok(())
 }
 

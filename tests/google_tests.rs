@@ -399,19 +399,23 @@ async fn test_1_sse_thought_signature_and_ordered_function_response_replay() {
     );
     assert_eq!(body2["generationConfig"]["maxOutputTokens"], 4096);
 
-    // Check model turn parts: verbatim thoughtSignature preserved on BOTH thought AND functionCall!
+    // Check model turn parts: verbatim thoughtSignature preserved on BOTH thought AND functionCall
+    // without merging unsigned thought chunks into signed ones!
     let model_parts = body2["contents"][1]["parts"].as_array().unwrap();
     assert_eq!(body2["contents"][1]["role"], "model");
     assert_eq!(model_parts[0]["thought"], true);
-    assert_eq!(model_parts[0]["text"], "Checking workspace files first.");
-    assert_eq!(model_parts[0]["thoughtSignature"], thought_sig);
-    assert_eq!(model_parts[1]["text"], "Inspecting Cargo.toml and src.");
-    assert_eq!(model_parts[2]["functionCall"]["name"], "read_file");
-    assert_eq!(model_parts[2]["functionCall"]["id"], "fc_01");
-    assert_eq!(model_parts[2]["thoughtSignature"], fc_sig);
-    assert_eq!(model_parts[3]["functionCall"]["name"], "list_dir");
-    assert_eq!(model_parts[3]["functionCall"]["id"], "fc_02");
-    assert!(model_parts[3].get("thoughtSignature").is_none());
+    assert_eq!(model_parts[0]["text"], "Checking workspace ");
+    assert!(model_parts[0].get("thoughtSignature").is_none());
+    assert_eq!(model_parts[1]["thought"], true);
+    assert_eq!(model_parts[1]["text"], "files first.");
+    assert_eq!(model_parts[1]["thoughtSignature"], thought_sig);
+    assert_eq!(model_parts[2]["text"], "Inspecting Cargo.toml and src.");
+    assert_eq!(model_parts[3]["functionCall"]["name"], "read_file");
+    assert_eq!(model_parts[3]["functionCall"]["id"], "fc_01");
+    assert_eq!(model_parts[3]["thoughtSignature"], fc_sig);
+    assert_eq!(model_parts[4]["functionCall"]["name"], "list_dir");
+    assert_eq!(model_parts[4]["functionCall"]["id"], "fc_02");
+    assert!(model_parts[4].get("thoughtSignature").is_none());
 
     // Check merged single user turn with functionResponse parts strictly in canonical call order!
     assert_eq!(body2["contents"].as_array().unwrap().len(), 3);
@@ -2120,6 +2124,18 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
         ),
+        (
+            "https://gateway.example/v1/models/gemini-3-pro:streamGenerateContent/",
+            "https://gateway.example/v1/models/gemini-3-pro:streamGenerateContent",
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-3-pro:generateContent/",
+            "https://gateway.example/v1/models/gemini-3-pro:generateContent",
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-3-pro:streamGenerateContent/?alt=sse",
+            "https://gateway.example/v1/models/gemini-3-pro:streamGenerateContent?alt=sse",
+        ),
     ] {
         let mut cfg = default_config();
         valid_url.clone_into(&mut cfg.api_base_url);
@@ -2239,6 +2255,18 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:batchGenerateContent:streamGenerateContent",
             None,
         ),
+        (
+            "https://gateway.example/v1/models/gemini-3-pro:streamGenerateContent/extra",
+            None,
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-3-pro:generateContent/extra",
+            None,
+        ),
+        (
+            "https://gateway.example/v1/models/gemini-3-pro:generateContent/models/gemini-3-pro:streamGenerateContent",
+            None,
+        ),
         ("https://", None),
         ("https://generativelanguage.googleapis.com/v1beta\r\n", None),
         (overlong_url.as_str(), None),
@@ -2260,5 +2288,520 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
                 "api_base_url error leaked secret marker: {err}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
+    let run_and_replay = |sse_frames: &[Value]| {
+        let body = sse_body(sse_frames);
+        async move {
+            let (provider, sender) =
+                streaming_provider(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]);
+            drop(sender);
+            let (tx, _rx) = mpsc::channel(32);
+            let reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+            let assistant = msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                reply.assistant_content.clone(),
+            );
+            let mut plan = base_plan(2, vec![first_message(), assistant], Vec::new());
+            plan.replay_attachments
+                .clone_from(&reply.replay_attachments);
+            let replayed_parts = encode_generate_content_request_with_options(
+                provider.config(),
+                &plan,
+                &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+            )
+            .unwrap()
+            .body["contents"][1]["parts"]
+                .clone();
+            (reply, replayed_parts)
+        }
+    };
+
+    // Case 1: Streamed thought chunks with distinct signatures stay in one Reasoning block in
+    // `assistant_content` while replaying every signed and unsigned piece verbatim without merging.
+    let thought_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "Second thought " }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "thought": true, "text": "done.", "thoughtSignature": "sig_thought_second" }
+        ] } }] }),
+    ];
+    let (thought_reply, thought_replayed) = run_and_replay(&thought_frames).await;
+    assert_eq!(
+        thought_reply.assistant_content,
+        vec![ContentBlock::Reasoning {
+            text: "First thought.Second thought done.".to_owned(),
+            signature: Some("sig_thought_first".to_owned()),
+        }]
+    );
+    let expected_thought_parts = json!([
+        { "thought": true, "text": "First thought.", "thoughtSignature": "sig_thought_first" },
+        { "thought": true, "text": "Second thought " },
+        { "thought": true, "text": "done.", "thoughtSignature": "sig_thought_second" }
+    ]);
+    assert_eq!(thought_replayed, expected_thought_parts);
+
+    // Case 2: An empty signed text carrier followed by unsigned visible text stays in one Text
+    // block and replays identically to single-chunk JSON.
+    let carrier_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "", "thoughtSignature": "sig_carrier" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Visible " }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "answer." }
+        ] } }] }),
+    ];
+    let (carrier_reply, carrier_replayed) = run_and_replay(&carrier_frames).await;
+    assert_eq!(
+        carrier_reply.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Visible answer.".to_owned(),
+        }]
+    );
+    let expected_carrier_parts = json!([
+        { "text": "", "thoughtSignature": "sig_carrier" },
+        { "text": "Visible answer." }
+    ]);
+    assert_eq!(carrier_replayed, expected_carrier_parts);
+
+    // Compare directly against single-chunk JSON body parsing for chunk-boundary invariance.
+    let single_chunk_json = json!({ "candidates": [{
+        "content": { "parts": expected_carrier_parts },
+        "finishReason": "STOP"
+    }] });
+    let (json_provider, json_sender) = streaming_provider(
+        200,
+        Some("application/json"),
+        vec![Ok(single_chunk_json.to_string().into_bytes())],
+    );
+    drop(json_sender);
+    let (json_tx, _json_rx) = mpsc::channel(32);
+    let json_reply = json_provider
+        .stream_turn(first_plan(), json_tx)
+        .await
+        .unwrap();
+    let json_assistant = msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        json_reply.assistant_content.clone(),
+    );
+    let mut json_plan = base_plan(2, vec![first_message(), json_assistant], Vec::new());
+    json_plan
+        .replay_attachments
+        .clone_from(&json_reply.replay_attachments);
+    let json_replayed = encode_generate_content_request_with_options(
+        json_provider.config(),
+        &json_plan,
+        &EncodeOptions::new().with_replay_store(json_provider.replay_store().as_ref()),
+    )
+    .unwrap()
+    .body["contents"][1]["parts"]
+        .clone();
+    assert_eq!(
+        carrier_reply.assistant_content,
+        json_reply.assistant_content
+    );
+    assert_eq!(carrier_replayed, json_replayed);
+
+    // Case 3: Two signed text parts with an unsigned delta in between stay in one Text block
+    // while replaying all three wire pieces with their exact optional signatures.
+    let text_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Part one.", "thoughtSignature": "sig_text_first" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Part " }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "two.", "thoughtSignature": "sig_text_second" }
+        ] } }] }),
+    ];
+    let (text_reply, text_replayed) = run_and_replay(&text_frames).await;
+    assert_eq!(
+        text_reply.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Part one.Part two.".to_owned(),
+        }]
+    );
+    assert_eq!(
+        text_replayed,
+        json!([
+            { "text": "Part one.", "thoughtSignature": "sig_text_first" },
+            { "text": "Part " },
+            { "text": "two.", "thoughtSignature": "sig_text_second" }
+        ])
+    );
+
+    // Case 4: Unsigned chunks before a signed chunk never merge into the signed piece, repeated
+    // signatures stay separate wire parts, and trailing empty unsigned text chunks are ignored.
+    let control_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "Open " }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "thought.", "thoughtSignature": "sig_open_thought" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "Same ", "thoughtSignature": "sig_same_text" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "sig.", "thoughtSignature": "sig_same_text" }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "" }
+        ] } }] }),
+    ];
+    let (control_reply, control_replayed) = run_and_replay(&control_frames).await;
+    assert_eq!(
+        control_reply.assistant_content,
+        vec![
+            ContentBlock::Reasoning {
+                text: "Open thought.".to_owned(),
+                signature: Some("sig_open_thought".to_owned()),
+            },
+            ContentBlock::Text {
+                text: "Same sig.".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        control_replayed,
+        json!([
+            { "thought": true, "text": "Open " },
+            { "thought": true, "text": "thought.", "thoughtSignature": "sig_open_thought" },
+            { "text": "Same ", "thoughtSignature": "sig_same_text" },
+            { "text": "sig.", "thoughtSignature": "sig_same_text" }
+        ])
+    );
+
+    // Case 5 (Gemini 3): Streamed text ending with an empty signed carrier chunk stays in one
+    // Text block and replays the trailing signed carrier without attaching it to earlier text.
+    let gemini3_frames = [
+        json!({ "candidates": [{ "content": { "parts": [{ "text": "The answer " }] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [{ "text": "is 4." }] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "text": "", "thoughtSignature": "sig_gemini3_tail" }
+        ] } }] }),
+    ];
+    let (g3_reply, g3_replayed) = run_and_replay(&gemini3_frames).await;
+    assert_eq!(
+        g3_reply.assistant_content,
+        vec![ContentBlock::Text {
+            text: "The answer is 4.".to_owned(),
+        }]
+    );
+    assert_eq!(
+        g3_replayed,
+        json!([
+            { "text": "The answer is 4." },
+            { "text": "", "thoughtSignature": "sig_gemini3_tail" }
+        ])
+    );
+
+    // Case 6 (Gemini 2.5): First chunk signed (text or thought) followed by unsigned chunks and
+    // a signed function call keeps one Text/Reasoning block while replaying every piece verbatim.
+    let gemini25_text_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "I'll ", "thoughtSignature": "sig_g25_text" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "text": "read the file." }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            {
+                "functionCall": { "id": "call_g25", "name": "read_file", "args": { "path": "a.rs" } },
+                "thoughtSignature": "sig_g25_call"
+            }
+        ] } }] }),
+    ];
+    let (g25_reply, g25_replayed) = run_and_replay(&gemini25_text_frames).await;
+    assert_eq!(g25_reply.assistant_content.len(), 2);
+    assert_eq!(
+        g25_reply.assistant_content[0],
+        ContentBlock::Text {
+            text: "I'll read the file.".to_owned(),
+        }
+    );
+    assert_eq!(
+        g25_replayed,
+        json!([
+            { "text": "I'll ", "thoughtSignature": "sig_g25_text" },
+            { "text": "read the file." },
+            {
+                "functionCall": { "id": "call_g25", "name": "read_file", "args": { "path": "a.rs" } },
+                "thoughtSignature": "sig_g25_call"
+            }
+        ])
+    );
+
+    // Gemini 2.5 first-chunk-signed thought retains the trailing unsigned thought on replay.
+    let gemini25_thought_frames = [
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "I should ", "thoughtSignature": "sig_g25_thought" }
+        ] } }] }),
+        json!({ "candidates": [{ "content": { "parts": [
+            { "thought": true, "text": "read the file." }
+        ] } }] }),
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+            { "functionCall": { "id": "call_g25_t", "name": "read_file", "args": { "path": "a.rs" } } }
+        ] } }] }),
+    ];
+    let (g25_thought_reply, g25_thought_replayed) = run_and_replay(&gemini25_thought_frames).await;
+    assert_eq!(g25_thought_reply.assistant_content.len(), 2);
+    assert_eq!(
+        g25_thought_reply.assistant_content[0],
+        ContentBlock::Reasoning {
+            text: "I should read the file.".to_owned(),
+            signature: Some("sig_g25_thought".to_owned()),
+        }
+    );
+    assert_eq!(
+        g25_thought_replayed,
+        json!([
+            { "thought": true, "text": "I should ", "thoughtSignature": "sig_g25_thought" },
+            { "thought": true, "text": "read the file." },
+            { "functionCall": { "id": "call_g25_t", "name": "read_file", "args": { "path": "a.rs" } } }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
+    let has_proposed_tool = |events: &[ProviderEvent]| {
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+    };
+    let has_replay_attachment = |events: &[ProviderEvent]| {
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ReplayAttachmentProduced(_)))
+    };
+
+    let tool_call_part = json!({
+        "functionCall": {
+            "id": "fc_aborted_1",
+            "name": "read_file",
+            "args": { "path": "a.rs" }
+        },
+        "thoughtSignature": "sig_call"
+    });
+
+    // Positive controls: STOP, MAX_TOKENS, CONTINUATION, and a missing finishReason
+    // allow host tool calls to be proposed and executed.
+    for reason in ["STOP", "MAX_TOKENS", "CONTINUATION"] {
+        let body = sse_body(&[json!({
+            "responseId": "gem_allowed",
+            "candidates": [{
+                "content": { "parts": [tool_call_part.clone()] },
+                "finishReason": reason
+            }]
+        })]);
+        let (result, events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]).await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::ToolCalls,
+            "{reason}"
+        );
+        assert_eq!(reply.tool_calls.len(), 1, "{reason}");
+        assert!(has_proposed_tool(&events), "{reason}");
+    }
+
+    // Missing finishReason in both non-streaming JSON and `[DONE]`-terminated SSE allows tool calls.
+    let missing_reason_json = json!({
+        "responseId": "gem_missing_json",
+        "candidates": [{
+            "content": { "parts": [tool_call_part.clone()] }
+        }]
+    });
+    let (json_res, json_events) = run_chunks(
+        200,
+        Some("application/json"),
+        vec![Ok(missing_reason_json.to_string().into_bytes())],
+    )
+    .await;
+    let json_reply = json_res.unwrap();
+    assert_eq!(json_reply.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(json_reply.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&json_events));
+
+    let missing_reason_sse = format!("data: {missing_reason_json}\n\ndata: [DONE]\n\n");
+    let (sse_res, sse_events) = run_chunks(
+        200,
+        Some("text/event-stream"),
+        vec![Ok(missing_reason_sse.into_bytes())],
+    )
+    .await;
+    let sse_reply = sse_res.unwrap();
+    assert_eq!(sse_reply.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(sse_reply.tool_calls.len(), 1);
+    assert!(has_proposed_tool(&sse_events));
+
+    // Broken-off replies suppress all tool calls and replay attachments while keeping arrived
+    // text and unsigned reasoning and reporting ProviderFinishReason::Error.
+    for reason in [
+        "OTHER",
+        "LANGUAGE",
+        "TOO_MANY_TOOL_CALLS",
+        "UNEXPECTED_ABORT",
+    ] {
+        let sse_frames = [
+            json!({
+                "responseId": "gem_broken_sse",
+                "candidates": [{
+                    "content": { "parts": [
+                        { "thought": true, "text": "Checking file", "thoughtSignature": "sig_thought" },
+                        { "text": "Partial reply" }
+                    ] }
+                }]
+            }),
+            json!({
+                "responseId": "gem_broken_sse",
+                "candidates": [{
+                    "content": { "parts": [tool_call_part.clone()] },
+                    "finishReason": reason
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 50,
+                    "candidatesTokenCount": 12,
+                    "thoughtsTokenCount": 8,
+                    "totalTokenCount": 70
+                }
+            }),
+        ];
+        let (result, events) = run_chunks(
+            200,
+            Some("text/event-stream"),
+            vec![Ok(sse_body(&sse_frames).into_bytes())],
+        )
+        .await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "sse {reason}"
+        );
+        assert!(reply.tool_calls.is_empty(), "sse {reason}");
+        assert!(reply.replay_attachments.is_empty(), "sse {reason}");
+        assert_eq!(
+            reply.assistant_content,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Checking file".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Partial reply".to_owned(),
+                },
+            ],
+            "sse {reason}"
+        );
+        assert!(!has_proposed_tool(&events), "sse {reason}");
+        assert!(!has_replay_attachment(&events), "sse {reason}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::UsageUpdate(_))),
+            "sse {reason}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Completed(_))),
+            "sse {reason}"
+        );
+
+        // Non-streaming JSON body with the same broken-off finishReason also suppresses tool calls.
+        let json_payload = json!({
+            "responseId": "gem_broken_json",
+            "candidates": [{
+                "content": { "parts": [
+                    { "thought": true, "text": "Checking file", "thoughtSignature": "sig_thought" },
+                    { "text": "Partial reply" },
+                    tool_call_part.clone()
+                ] },
+                "finishReason": reason
+            }]
+        });
+        let (result, events) = run_chunks(
+            200,
+            Some("application/json"),
+            vec![Ok(json_payload.to_string().into_bytes())],
+        )
+        .await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "json {reason}"
+        );
+        assert!(reply.tool_calls.is_empty(), "json {reason}");
+        assert!(reply.replay_attachments.is_empty(), "json {reason}");
+        assert_eq!(
+            reply.assistant_content,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Checking file".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Partial reply".to_owned(),
+                },
+            ],
+            "json {reason}"
+        );
+        assert!(!has_proposed_tool(&events), "json {reason}");
+        assert!(!has_replay_attachment(&events), "json {reason}");
+
+        // A malformed or empty-name function call on a broken-off reply is also suppressed
+        // cleanly without failing batch correlation validation.
+        let broken_malformed = sse_body(&[json!({
+            "responseId": "gem_broken_bad_call",
+            "candidates": [{
+                "content": { "parts": [
+                    { "text": "Halfway" },
+                    { "functionCall": { "id": "", "name": "", "args": {} } }
+                ] },
+                "finishReason": reason
+            }]
+        })]);
+        let (result, events) = run_chunks(
+            200,
+            Some("text/event-stream"),
+            vec![Ok(broken_malformed.into_bytes())],
+        )
+        .await;
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.finish_reason,
+            ProviderFinishReason::Error,
+            "malformed call {reason}"
+        );
+        assert!(reply.tool_calls.is_empty(), "malformed call {reason}");
+        assert_eq!(
+            reply.assistant_content,
+            vec![ContentBlock::Text {
+                text: "Halfway".to_owned(),
+            }],
+            "malformed call {reason}"
+        );
+        assert!(!has_proposed_tool(&events), "malformed call {reason}");
     }
 }
