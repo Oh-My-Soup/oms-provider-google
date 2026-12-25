@@ -319,6 +319,12 @@ pub fn parse_google_quota_summary_json(
 /// `google.rpc.RetryInfo`, `google.rpc.ErrorInfo`) combined with response headers into a
 /// [`GoogleQuotaSnapshot`].
 ///
+/// Only emits [`GoogleQuotaSource::QuotaFailureError`] / [`GoogleQuotaStatus::Exhausted`] when
+/// `http_status == 429` (with a body quota or retry signal), `error.status == "RESOURCE_EXHAUSTED"`,
+/// or `google.rpc.QuotaFailure` violations are present. Non-429 transient errors carrying only
+/// `google.rpc.RetryInfo` (such as `503 UNAVAILABLE`, `504 DEADLINE_EXCEEDED`, or `409 ABORTED`)
+/// fall back to any rate-limit headers without fabricating an exhausted quota snapshot.
+///
 /// Returns `None` when neither the body nor headers carry quota or rate-limit signals.
 pub fn parse_google_quota_error_body(
     body: &[u8],
@@ -377,7 +383,10 @@ pub fn parse_google_quota_error_body(
         }
     }
 
-    if violations.is_empty() && rpc_retry_delay_ms.is_none() && !is_resource_exhausted {
+    let has_quota_failure_body = is_resource_exhausted
+        || !violations.is_empty()
+        || (http_status == 429 && rpc_retry_delay_ms.is_some());
+    if !has_quota_failure_body {
         return header_snapshot;
     }
 

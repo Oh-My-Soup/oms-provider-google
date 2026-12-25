@@ -137,6 +137,7 @@ pub(super) fn prepare_turn_finalization(
             PartState::Thought {
                 text,
                 thought_signature,
+                ..
             } => {
                 if let Some(ref sig) = thought_signature {
                     signed_parts.push(GoogleSignedPartRecord {

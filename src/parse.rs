@@ -52,11 +52,21 @@ pub(super) enum ExplicitIdField {
     Explicit(String),
 }
 
+/// Distinguishes native Gemini `thought: true` parts from leaked reasoning routed out of visible
+/// text by [`oms_provider_support::stream_heal::StreamMarkupHealer`] so healer-routed text can
+/// never coalesce into or steal a verbatim `thoughtSignature` from native thought parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThoughtOrigin {
+    Native,
+    Healed,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum PartState {
     Thought {
         text: String,
         thought_signature: Option<String>,
+        origin: ThoughtOrigin,
     },
     Text {
         text: String,
@@ -70,6 +80,26 @@ pub(super) enum PartState {
         arguments_json: Value,
         thought_signature: Option<String>,
     },
+}
+
+/// Tracks whether the next emitted text part may coalesce into the preceding `PartState::Text`
+/// or must start a distinct part after a part boundary (`part_idx > 0`) or conflicting
+/// `thoughtSignature`, even if leading bytes are held back by `StreamMarkupHealer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TextCoalesceState {
+    #[default]
+    AllowCoalesce,
+    StartNewPart,
+}
+
+impl TextCoalesceState {
+    const fn allows_coalesce(self) -> bool {
+        matches!(self, Self::AllowCoalesce)
+    }
+
+    const fn starts_new_part(self) -> bool {
+        matches!(self, Self::StartNewPart)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -87,6 +117,7 @@ pub(super) struct StreamAccumulator {
     guards: StreamGuardState,
     pending_text_signature: Option<String>,
     active_text_signature: Option<String>,
+    text_coalesce_state: TextCoalesceState,
 }
 
 impl StreamAccumulator {
@@ -391,6 +422,15 @@ async fn ingest_part(
     if is_thought {
         flush_text_healer(acc, ctx, event_tx).await?;
 
+        if !can_coalesce_thought_part(
+            acc.parts.last(),
+            thought_sig.as_deref(),
+            ThoughtOrigin::Native,
+            allow_coalesce,
+        ) {
+            acc.guards.reset_thinking_harmony_scanner();
+        }
+
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
         acc.guards.observe_reasoning(piece)?;
 
@@ -406,19 +446,29 @@ async fn ingest_part(
             acc.emitted_any_delta = true;
         }
 
-        append_thought_part(acc, piece, thought_sig, allow_coalesce);
+        append_thought_part(
+            acc,
+            piece,
+            thought_sig,
+            ThoughtOrigin::Native,
+            allow_coalesce,
+        );
         return Ok(());
     }
 
     // 3. Ordinary visible `text` part (may carry leaked markup healed by `StreamMarkupHealer`
     //    and/or a verbatim `thoughtSignature`).
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
-        let last_text_sig = match acc.parts.last() {
-            Some(PartState::Text {
-                thought_signature: Some(existing),
-                ..
-            }) => Some(existing.as_str()),
-            _ => None,
+        let last_text_sig = if acc.text_coalesce_state.starts_new_part() {
+            None
+        } else {
+            match acc.parts.last() {
+                Some(PartState::Text {
+                    thought_signature: Some(existing),
+                    ..
+                }) => Some(existing.as_str()),
+                _ => None,
+            }
         };
         let sig_conflicts = thought_sig.as_deref().is_some_and(|incoming| {
             acc.pending_text_signature
@@ -432,15 +482,22 @@ async fn ingest_part(
         });
         if !allow_coalesce || sig_conflicts {
             flush_text_healer(acc, ctx, event_tx).await?;
+            acc.text_coalesce_state = TextCoalesceState::StartNewPart;
         }
 
         if let Some(ref incoming_sig) = thought_sig {
             acc.active_text_signature = Some(incoming_sig.clone());
         }
 
+        let effective_allow_coalesce = allow_coalesce && acc.text_coalesce_state.allows_coalesce();
+
         if piece.is_empty() {
             if let Some(sig) = thought_sig {
-                append_text_part(acc, "", Some(sig), allow_coalesce);
+                if acc.guards.has_buffered_text() {
+                    acc.pending_text_signature = Some(sig);
+                } else {
+                    append_text_part(acc, "", Some(sig), effective_allow_coalesce);
+                }
             }
             return Ok(());
         }
@@ -461,7 +518,7 @@ async fn ingest_part(
                         acc,
                         guarded.chunk.text_delta,
                         effective_sig.take(),
-                        allow_coalesce,
+                        effective_allow_coalesce,
                         ctx,
                         event_tx,
                     )
@@ -478,7 +535,7 @@ async fn ingest_part(
                         .await?;
                 }
                 if has_text {
-                    let coalesce_text = allow_coalesce && !has_thinking;
+                    let coalesce_text = effective_allow_coalesce && !has_thinking;
                     emit_text_delta(
                         acc,
                         guarded.chunk.text_delta,
@@ -496,7 +553,7 @@ async fn ingest_part(
             if guarded.healer_has_buffered_bytes {
                 acc.pending_text_signature = Some(remaining_sig);
             } else {
-                append_text_part(acc, "", Some(remaining_sig), allow_coalesce);
+                append_text_part(acc, "", Some(remaining_sig), effective_allow_coalesce);
             }
         }
     }
@@ -521,6 +578,7 @@ async fn flush_text_healer(
 ) -> Result<(), GoogleError> {
     let tail = acc.guards.flush_text()?;
     let mut pending_sig = acc.pending_text_signature.take();
+    let flush_allow_coalesce = std::mem::take(&mut acc.text_coalesce_state).allows_coalesce();
     acc.active_text_signature = None;
 
     if !tail.thinking_delta.is_empty() {
@@ -531,14 +589,14 @@ async fn flush_text_healer(
             acc,
             tail.text_delta,
             pending_sig.take(),
-            true,
+            flush_allow_coalesce,
             ctx,
             event_tx,
         )
         .await?;
     }
     if let Some(remaining_sig) = pending_sig {
-        append_text_part(acc, "", Some(remaining_sig), true);
+        append_text_part(acc, "", Some(remaining_sig), flush_allow_coalesce);
     }
     Ok(())
 }
@@ -561,7 +619,7 @@ async fn emit_healed_thinking_delta(
     )
     .await?;
     acc.emitted_any_delta = true;
-    append_thought_part(acc, &delta, None, true);
+    append_thought_part(acc, &delta, None, ThoughtOrigin::Healed, true);
     Ok(())
 }
 
@@ -589,28 +647,49 @@ async fn emit_text_delta(
     Ok(())
 }
 
+fn can_coalesce_thought_part(
+    last_part: Option<&PartState>,
+    thought_sig: Option<&str>,
+    origin: ThoughtOrigin,
+    allow_coalesce: bool,
+) -> bool {
+    allow_coalesce
+        && matches!(
+            last_part,
+            Some(PartState::Thought {
+                thought_signature: existing_sig,
+                origin: existing_origin,
+                ..
+            }) if *existing_origin == origin
+                && (existing_sig.is_none()
+                    || thought_sig.is_none()
+                    || existing_sig.as_deref() == thought_sig)
+        )
+}
+
 fn append_thought_part(
     acc: &mut StreamAccumulator,
     piece: &str,
     thought_sig: Option<String>,
+    origin: ThoughtOrigin,
     allow_coalesce: bool,
 ) {
-    // Coalesce consecutive streaming thought deltas into the open Thought part while
-    // retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
-    // within the same chunk or moving signatures across distinct blocks).
-    let can_coalesce = allow_coalesce
-        && matches!(
-            acc.parts.last(),
-            Some(PartState::Thought {
-                thought_signature: existing_sig,
-                ..
-            }) if existing_sig.is_none() || thought_sig.is_none() || existing_sig == &thought_sig
-        );
+    // Coalesce consecutive streaming thought deltas of the same origin into the open Thought part
+    // while retaining any non-empty verbatim `thoughtSignature` (never merging distinct parts
+    // within the same chunk, mixing native and healer-routed reasoning, or moving signatures
+    // across distinct blocks).
+    let can_coalesce = can_coalesce_thought_part(
+        acc.parts.last(),
+        thought_sig.as_deref(),
+        origin,
+        allow_coalesce,
+    );
 
     if can_coalesce {
         if let Some(PartState::Thought {
             text,
             thought_signature,
+            ..
         }) = acc.parts.last_mut()
         {
             text.push_str(piece);
@@ -622,6 +701,7 @@ fn append_thought_part(
         acc.parts.push(PartState::Thought {
             text: piece.to_owned(),
             thought_signature: thought_sig,
+            origin,
         });
     }
 }
@@ -651,11 +731,13 @@ fn append_text_part(
                 *thought_signature = Some(sig);
             }
         }
+        acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
     } else if !piece.is_empty() || thought_sig.is_some() {
         acc.parts.push(PartState::Text {
             text: piece.to_owned(),
             thought_signature: thought_sig,
         });
+        acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
     }
 }
 

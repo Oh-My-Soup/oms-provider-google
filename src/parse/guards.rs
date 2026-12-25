@@ -227,6 +227,15 @@ impl RollingHarmonyScanner {
         }
     }
 
+    fn reset(&mut self) {
+        self.tail.clear();
+        self.active_fence = None;
+        self.line_prefix.clear();
+        self.line_prefix_full = false;
+        self.line_overflow_non_ws = false;
+        self.line_overflow_backtick = false;
+    }
+
     fn scan(&mut self, delta: &str, surface: HarmonySurface, hook: &HarmonyLeakHook) {
         if delta.is_empty() {
             return;
@@ -482,6 +491,9 @@ impl StreamGuardState {
         };
 
         self.notify_healed(&chunk);
+        if !was_in_thinking && (now_in_thinking || !chunk.thinking_delta.is_empty()) {
+            self.thinking_harmony_scanner.reset();
+        }
         if !chunk.thinking_delta.is_empty() {
             self.observe_reasoning(&chunk.thinking_delta)?;
         }
@@ -493,10 +505,27 @@ impl StreamGuardState {
         })
     }
 
+    /// Whether the active [`StreamMarkupHealer`] currently holds back any undecoded lookahead
+    /// bytes.
+    pub(super) fn has_buffered_text(&self) -> bool {
+        self.healer
+            .as_ref()
+            .is_some_and(|healer| healer.buffered_len() > 0)
+    }
+
+    /// Reset the rolling Harmony scanner for reasoning deltas at non-coalescing thought part
+    /// boundaries so unclosed fences or partial token prefixes do not cross distinct parts.
+    pub(super) fn reset_thinking_harmony_scanner(&mut self) {
+        self.thinking_harmony_scanner.reset();
+    }
+
     /// Flush held-back bytes and close any open [`StreamMarkupHealer`] state-machine states
     /// (`InThinkingTag`, `InFencedThinking`, `InDsmlEnvelope`, `HarmonyToolBody`, dangling Harmony
-    /// prefixes) at a part boundary or stream EOF.
+    /// prefixes) at a part boundary or stream EOF, and unconditionally reset the rolling visible
+    /// text Harmony scanner so unclosed fences or partial token tails cannot cross part
+    /// boundaries.
     pub(super) fn flush_text(&mut self) -> Result<StreamHealChunk, GoogleError> {
+        self.text_harmony_scanner.reset();
         let Some(ref mut healer) = self.healer else {
             return Ok(StreamHealChunk::default());
         };
