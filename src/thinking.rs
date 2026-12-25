@@ -1,5 +1,5 @@
 //! Model-aware Google Gemini thinking configuration resolution (`thinkingBudget`, `off: 0`,
-//! `thinkingLevel`, and effort clamping) from [`EffortPolicy`] and [`ThinkingEffort`] (`P1-04`).
+//! `thinkingLevel`, and effort clamping) from [`EffortPolicy`] and [`ThinkingEffort`].
 //!
 //! # Model-Family Rules
 //! - **Gemini 2.5 Flash** (`gemini-2.5-flash*`, excluding Flash-Lite): budget mode

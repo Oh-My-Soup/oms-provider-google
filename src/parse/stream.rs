@@ -138,7 +138,7 @@ pub async fn parse_generate_content_stream(
 }
 
 /// Parse a Gemini `streamGenerateContent?alt=sse` SSE stream with explicit
-/// [`GoogleStreamGuardsConfig`] and [`GoogleStreamHooks`] (`P1-04`).
+/// [`GoogleStreamGuardsConfig`] and [`GoogleStreamHooks`].
 pub async fn parse_generate_content_stream_with_guards(
     sse_bytes: &[u8],
     ctx: &ParseContext,

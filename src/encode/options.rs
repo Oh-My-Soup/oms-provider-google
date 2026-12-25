@@ -1,6 +1,6 @@
 //! Multimodal `ImageRef` wire encoding, tool-output image extraction, model-aware Gemini
 //! thinking budget/level resolution, `ServiceTier`, and `CacheRetention` / `cachedContent`
-//! mapping for Google Gemini `GenerateContent` requests (RFC-0001 §4.4 Slot 1, `P1-04`, `CS-34`,
+//! mapping for Google Gemini `GenerateContent` requests (RFC-0001 §4.4 Slot 1, `CS-34`,
 //! `CS-37`).
 
 use oms_contracts::{
@@ -131,7 +131,7 @@ pub(super) fn encode_tool_outcome_with_images(
 /// Resolve the effective [`GoogleThinkingConfig`] for a request targeting `model`:
 ///
 /// 1. Per-request `encode_options.effort_policy` (highest precedence, model-aware).
-/// 2. Explicit static `config.thinking` (preserves 100% Wave 1 backwards compatibility).
+/// 2. Explicit static `config.thinking` (preserves pinned static thinking configuration).
 /// 3. Config-level `config.effort_policy` (model-aware Gemini 2.5 `thinkingBudget` / 3.x+
 ///    `thinkingLevel` clamping).
 /// 4. `None` when neither thinking config nor effort policy is set.

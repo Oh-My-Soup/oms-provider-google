@@ -1,6 +1,6 @@
 //! [`GoogleGeminiProvider`] implementing [`oms_sdk::Provider`] (OMS v2 Slot 1)
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
-//! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R13, R19, B4, B5, Wave 2A `P1-04`).
+//! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R13, R19, B4, B5).
 
 use std::{
     collections::BTreeMap,
@@ -51,7 +51,7 @@ use crate::{
 };
 
 /// Additive per-turn options combining canonical [`ModelRequestOptions`] with Google-specific
-/// Wave 2A overrides (`EffortPolicy`, `parent_effort`, `hide_thinking_summary`, `cachedContent`).
+/// overrides (`EffortPolicy`, `parent_effort`, `hide_thinking_summary`, `cachedContent`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GoogleTurnOptions {
     pub model_options: ModelRequestOptions,
@@ -132,7 +132,7 @@ impl GoogleTurnOptions {
 ///   observable assistant output delta has been emitted (`R9`, `R13`).
 /// - Wires [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] and
 ///   [`oms_provider_support::stream_heal::StreamMarkupHealer`] on streamed/JSON responses and
-///   passively captures rate-limit / quota snapshots for `oms usage` / `/usage` (`P1-04`).
+///   passively captures rate-limit / quota snapshots for `oms usage` / `/usage`.
 pub struct GoogleGeminiProvider {
     config: GoogleGeminiConfig,
     http_broker: Arc<dyn HttpCredentialBroker>,
@@ -209,13 +209,13 @@ impl GoogleGeminiProvider {
         self
     }
 
-    /// Configure a model-aware [`EffortPolicy`] on the provider (`P1-04`).
+    /// Configure a model-aware [`EffortPolicy`] on the provider.
     pub fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
         self.config = self.config.with_effort_policy(effort_policy);
         self
     }
 
-    /// Configure a pinned [`ThinkingEffort`] resolved model-aware on the provider (`P1-04`).
+    /// Configure a pinned [`ThinkingEffort`] resolved model-aware on the provider.
     pub fn with_thinking_effort(mut self, effort: ThinkingEffort) -> Self {
         self.config = self.config.with_thinking_effort(effort);
         self
@@ -234,33 +234,33 @@ impl GoogleGeminiProvider {
     }
 
     /// Configure [`GoogleStreamGuardsConfig`] controlling [`oms_provider_support::stream_heal::StreamMarkupHealer`]
-    /// and [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] (`P1-04`).
+    /// and [`oms_provider_support::thinking_loop::ThinkingLoopDetector`].
     pub const fn with_stream_guards(mut self, guards: GoogleStreamGuardsConfig) -> Self {
         self.stream_guards = guards;
         self
     }
 
-    /// Override or disable [`StreamHealConfig`] on streamed responses (`P1-04`).
+    /// Override or disable [`StreamHealConfig`] on streamed responses.
     pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
         self.stream_guards.stream_heal = config;
         self
     }
 
-    /// Override or disable [`ThinkingLoopConfig`] on streamed responses (`P1-04`).
+    /// Override or disable [`ThinkingLoopConfig`] on streamed responses.
     pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
         self.stream_guards.thinking_loop = config;
         self
     }
 
     /// Attach diagnostic [`GoogleStreamHooks`] invoked on thinking loops, healed markup, and
-    /// Harmony leakage (`P1-04`).
+    /// Harmony leakage.
     pub fn with_stream_hooks(mut self, hooks: GoogleStreamHooks) -> Self {
         self.stream_hooks = hooks;
         self
     }
 
     /// Subscribe a live [`QuotaObserver`] invoked whenever a response yields a rate-limit or
-    /// quota snapshot (`P1-04`).
+    /// quota snapshot.
     pub fn with_quota_observer(mut self, observer: QuotaObserver) -> Self {
         self.quota_observer = Some(observer);
         self
@@ -288,7 +288,7 @@ impl GoogleGeminiProvider {
     }
 
     /// Return the most recent [`GoogleQuotaSnapshot`] passively captured from upstream HTTP
-    /// response headers or `429 QuotaFailure` payloads, if any (`P1-04`).
+    /// response headers or `429 QuotaFailure` payloads, if any.
     pub fn last_quota_snapshot(&self) -> Option<GoogleQuotaSnapshot> {
         self.last_quota
             .lock()
@@ -298,7 +298,7 @@ impl GoogleGeminiProvider {
 
     /// Construct a brokered [`GoogleQuotaFetcher`] bound to this provider's configuration,
     /// [`HttpCredentialBroker`], [`EpochProvider`], and [`Clock`] for active `oms usage` / `/usage`
-    /// queries (`P1-04`).
+    /// queries.
     pub fn quota_fetcher(&self) -> GoogleQuotaFetcher {
         GoogleQuotaFetcher::from_validated(
             self.config.clone(),
@@ -396,7 +396,7 @@ impl GoogleGeminiProvider {
             .await
     }
 
-    /// Execute a streaming provider turn with Wave 0 [`ModelRequestOptions`] returning the
+    /// Execute a streaming provider turn with canonical [`ModelRequestOptions`] returning the
     /// strongly typed [`GoogleError`].
     pub async fn stream_turn_with_options_typed(
         &self,
@@ -412,7 +412,7 @@ impl GoogleGeminiProvider {
         .await
     }
 
-    /// Execute a streaming provider turn with Wave 2A [`GoogleTurnOptions`] (`ModelRequestOptions`,
+    /// Execute a streaming provider turn with [`GoogleTurnOptions`] (`ModelRequestOptions`,
     /// per-turn `EffortPolicy`, `parent_effort`, `hide_thinking_summary`, and `cachedContent`)
     /// returning the strongly typed [`GoogleError`].
     pub async fn stream_turn_with_google_options_typed(

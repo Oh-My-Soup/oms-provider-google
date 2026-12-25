@@ -1,9 +1,9 @@
-//! Wave 1A parity regression tests for `oms-provider-google`:
+//! Retry, multimodal encoding, and request-option regression tests for `oms-provider-google`:
 //! - Pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` + `Retry-After`)
 //! - Strict non-retry once any assistant delta has been emitted (`R9`, `R13`)
 //! - Safe empty-completion retry via `evaluate_empty_completion_retry`
 //! - Native multimodal `ImageRef` wire encoding (`inlineData`) + fail-closed validation
-//! - Wave 0 `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`)
+//! - Canonical `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`)
 //! - End-to-end verification against a local mock HTTP/1.1 server
 
 #![forbid(unsafe_code)]
@@ -177,7 +177,7 @@ fn default_config() -> GoogleGeminiConfig {
     GoogleGeminiConfig::new(
         DEFAULT_GOOGLE_API_BASE_URL,
         "gemini-2.5-pro",
-        ProviderAccountAffinity::new("acct-google-wave1").unwrap(),
+        ProviderAccountAffinity::new("acct-google-retry").unwrap(),
         SecretHandleId::new("google-api-key").unwrap(),
     )
     .with_max_output_tokens(4096)
@@ -212,8 +212,8 @@ fn sample_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
         projection_constraints: None,
         cache_routing_key: None,
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-wave1-test").unwrap(),
-        plan_digest: ContentDigest::sha256_of(b"wave1-plan"),
+        authorization_domain: AuthorizationDomain::new("domain-retry-test").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"retry-plan"),
     }
 }
 
@@ -1827,7 +1827,7 @@ async fn tool_result_image_ref_rejects_invalid_mime_oversized_empty_tampered_and
 }
 
 // ============================================================================
-// 5. Wave 0 `ModelRequestOptions` Encoding (`SamplingParams`, `ServiceTier`, `CacheRetention`)
+// 5. Canonical `ModelRequestOptions` Encoding (`SamplingParams`, `ServiceTier`, `CacheRetention`)
 // ============================================================================
 
 #[tokio::test]

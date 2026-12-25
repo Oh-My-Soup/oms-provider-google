@@ -97,14 +97,13 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Supply Wave 0 [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
+    /// Supply canonical [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
     pub const fn with_model_options(mut self, model_options: &'a ModelRequestOptions) -> Self {
         self.model_options = Some(model_options);
         self
     }
 
-    /// Supply a per-request model-aware [`EffortPolicy`] overriding config thinking settings
-    /// (`P1-04`).
+    /// Supply a per-request model-aware [`EffortPolicy`] overriding config thinking settings.
     pub const fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
         self.effort_policy = Some(effort_policy);
         self

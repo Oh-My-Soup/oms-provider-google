@@ -80,7 +80,7 @@ pub enum GoogleError {
     #[error("malformed Google Gemini payload: {0}")]
     MalformedResponse(String),
 
-    /// Streaming thinking-loop detector interrupted a degenerate reasoning loop (`P1-04`).
+    /// Streaming thinking-loop detector interrupted a degenerate reasoning loop.
     #[error("Google Gemini thinking loop detected ({kind:?}): {detection}")]
     ThinkingLoopDetected {
         detection: ThinkingLoopDetection,
@@ -124,7 +124,7 @@ impl GoogleError {
     }
 
     /// Returns `true` if this error was caused by [`oms_provider_support::thinking_loop::ThinkingLoopDetector`]
-    /// interrupting a degenerate reasoning loop (`P1-04`).
+    /// interrupting a degenerate reasoning loop.
     pub const fn is_thinking_loop_detected(&self) -> bool {
         matches!(self, Self::ThinkingLoopDetected { .. })
     }

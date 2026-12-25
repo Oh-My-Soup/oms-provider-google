@@ -158,14 +158,14 @@ impl GoogleThinkingConfig {
         self
     }
 
-    /// Resolve a model-aware [`GoogleThinkingConfig`] from a [`ThinkingEffort`] (`P1-04`).
+    /// Resolve a model-aware [`GoogleThinkingConfig`] from a [`ThinkingEffort`].
     pub fn from_effort(model: &str, effort: ThinkingEffort) -> Option<Self> {
         resolve_google_thinking(model, EffortPolicy::Persistent(effort), None, false)
             .thinking_config
     }
 
     /// Resolve a model-aware [`GoogleThinkingConfig`] from an [`EffortPolicy`] and optional parent
-    /// effort (`P1-04`).
+    /// effort.
     pub fn from_effort_policy(
         model: &str,
         policy: EffortPolicy,
@@ -207,7 +207,7 @@ pub struct GoogleGeminiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<GoogleThinkingConfig>,
     /// Optional model-aware [`EffortPolicy`] resolved into Gemini 2.5 `thinkingBudget` or Gemini
-    /// 3+/4+ `thinkingLevel` when [`Self::thinking`] is not pinned explicitly (`P1-04`).
+    /// 3+/4+ `thinkingLevel` when [`Self::thinking`] is not pinned explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_policy: Option<EffortPolicy>,
     /// When `true`, requests `includeThoughts: false` while preserving internal reasoning.
@@ -333,7 +333,7 @@ impl GoogleGeminiConfig {
     }
 
     /// Configure a model-aware [`EffortPolicy`] resolved into Gemini 2.5 `thinkingBudget` or
-    /// Gemini 3+/4+ `thinkingLevel` (`P1-04`). Clears any pinned static [`Self::thinking`].
+    /// Gemini 3+/4+ `thinkingLevel`. Clears any pinned static [`Self::thinking`].
     pub fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
         self.effort_policy = Some(effort_policy);
         self.thinking = None;

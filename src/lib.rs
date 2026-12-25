@@ -1,5 +1,5 @@
 //! `oms-provider-google` — Google Gemini `GenerateContent` API Provider for OMS v2
-//! (Slot 1, RFC-0001 v5 §§4.4 Slot 1, 5.2, 7 Phase 2, R9–R11, R19, B4, Wave 2A `P1-04`).
+//! (Slot 1, RFC-0001 v5 §§4.4 Slot 1, 5.2, R9–R11, R19, B4).
 //!
 //! # Key Guarantees
 //! - `#![forbid(unsafe_code)]`
@@ -35,7 +35,7 @@
 //! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks
 //!   fail-closed via [`oms_provider_support::media::resolve_and_encode_image_ref`] into native
 //!   Gemini `{"inlineData": {"mimeType": ..., "data": ...}}` parts.
-//! - **Wave 0/2 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//! - **Canonical `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping `SamplingParams`, `ServiceTier`, and `CacheRetention` / validated `cachedContent`.
 //! - **Safety / Recitation / Prompt-Block Isolation**: Isolates `SAFETY`, `RECITATION`,
 //!   `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into

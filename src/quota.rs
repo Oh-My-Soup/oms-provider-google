@@ -1,5 +1,5 @@
 //! Brokered Google Gemini quota & rate-limit snapshot fetcher for `oms usage` / `/usage`
-//! (`P1-04`, RFC-0001 R19, B5, RFC-0002 `CS-34`, `CS-37`, `CS-54`).
+//! (RFC-0001 R19, B5, RFC-0002 `CS-34`, `CS-37`, `CS-54`).
 //!
 //! Supports both:
 //! - **Active brokered fetching** via [`GoogleQuotaFetcher`] over [`HttpCredentialBroker`] using
