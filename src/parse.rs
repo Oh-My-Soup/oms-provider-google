@@ -501,27 +501,7 @@ async fn finalize_turn(
     // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
     // or produces replay attachments.
     if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
-        let mut assistant_content: Vec<ContentBlock> = Vec::new();
-        for part in acc.parts {
-            match part {
-                PartState::Text { pieces } => {
-                    let text = join_pieces(&pieces);
-                    if !text.is_empty() {
-                        assistant_content.push(ContentBlock::Text { text });
-                    }
-                }
-                PartState::Thought { pieces } => {
-                    let text = join_pieces(&pieces);
-                    if !text.is_empty() {
-                        assistant_content.push(ContentBlock::Reasoning {
-                            text,
-                            signature: None,
-                        });
-                    }
-                }
-                PartState::FunctionCall { .. } => {}
-            }
-        }
+        let assistant_content = broken_off_content(&acc.parts);
 
         if has_usage {
             send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
@@ -708,6 +688,30 @@ async fn finalize_turn(
 
     send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
+}
+
+/// Text and unsigned reasoning of a reply that was broken off, without its calls.
+fn broken_off_content(parts: &[PartState]) -> Vec<ContentBlock> {
+    let mut content: Vec<ContentBlock> = Vec::new();
+    for part in parts {
+        let (PartState::Text { pieces } | PartState::Thought { pieces }) = part else {
+            continue;
+        };
+        let text = join_pieces(pieces);
+        if text.is_empty() {
+            continue;
+        }
+
+        content.push(if matches!(part, PartState::Text { .. }) {
+            ContentBlock::Text { text }
+        } else {
+            ContentBlock::Reasoning {
+                text,
+                signature: None,
+            }
+        });
+    }
+    content
 }
 
 /// Strictly enforce RFC-0001 B4 on all `functionCall` parts in the batch:
