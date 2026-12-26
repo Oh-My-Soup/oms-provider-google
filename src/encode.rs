@@ -18,13 +18,14 @@
 //!   follow-up `user` turn on older Gemini models.
 
 mod options;
+mod replay;
 
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
-    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey, ReplayMode,
-    ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+    CanonicalMessage, ContentBlock, ContentDigest, EffortPolicy, ExecutionOwner, LogicalCallId,
+    MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    ThinkingEffort, ToolDescriptor, ToolOutcome, ToolResultBlock,
 };
 pub use oms_provider_support::media::{
     EncodedImageBlock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
@@ -37,32 +38,37 @@ use oms_provider_support::{
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use serde_json::{Map, Value, json};
 
-use self::options::{
-    ImageSlotKey, RequestImagePlan, ResolvedImagePart, build_generation_config,
-    encode_service_tier, encode_tool_outcome_parts, image_placeholder_text,
-};
 pub use self::options::{
     MAX_GOOGLE_REQUEST_IMAGES, MAX_GOOGLE_STOP_SEQUENCES, MAX_TOTAL_INLINE_IMAGE_BYTES,
+    effective_cache_retention, effective_service_tier, encode_service_tier,
+};
+use self::{
+    options::{
+        ImageSlotKey, RequestImagePlan, ResolvedImagePart, build_generation_config,
+        encode_tool_outcome_parts, image_placeholder_text, resolve_cached_content,
+    },
+    replay::{encode_model_parts, resolve_replay_attachments},
 };
 use crate::{
-    config::{GoogleGeminiConfig, PROVIDER_MODULE_ID, validate_model_id},
+    config::{GoogleGeminiConfig, validate_model_id},
     error::{GoogleError, MalformedCorrelationKind},
     model_rules::model_supports_function_response_parts,
-    replay::{
-        GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-        GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment, ReplayPayloadStore,
-        load_verified_payload,
-    },
+    replay::{GoogleCallCorrelation, ReplayPayloadStore},
 };
 
 /// Options controlling Gemini request encoding (contribution lookup, verbatim replay store,
-/// multimodal image payload resolution, and additive [`ModelRequestOptions`]).
+/// multimodal image payload resolution, additive [`ModelRequestOptions`], model-aware
+/// [`EffortPolicy`], and per-request `cachedContent` overrides).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
     pub model_options: Option<&'a ModelRequestOptions>,
+    pub effort_policy: Option<EffortPolicy>,
+    pub parent_effort: Option<ThinkingEffort>,
+    pub hide_thinking_summary: Option<bool>,
+    pub cached_content: Option<&'a str>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -72,6 +78,10 @@ impl<'a> EncodeOptions<'a> {
             replay_store: None,
             image_resolver: None,
             model_options: None,
+            effort_policy: None,
+            parent_effort: None,
+            hide_thinking_summary: None,
+            cached_content: None,
         }
     }
 
@@ -99,6 +109,35 @@ impl<'a> EncodeOptions<'a> {
     /// `CacheRetention`).
     pub const fn with_model_options(mut self, model_options: &'a ModelRequestOptions) -> Self {
         self.model_options = Some(model_options);
+        self
+    }
+
+    /// Supply a per-request model-aware [`EffortPolicy`] overriding config thinking settings.
+    pub const fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
+        self.effort_policy = Some(effort_policy);
+        self
+    }
+
+    /// Shorthand for `.with_effort_policy(EffortPolicy::Persistent(effort))`.
+    pub const fn with_thinking_effort(self, effort: ThinkingEffort) -> Self {
+        self.with_effort_policy(EffortPolicy::Persistent(effort))
+    }
+
+    /// Supply the parent session's [`ThinkingEffort`] for [`EffortPolicy::Inherit`].
+    pub const fn with_parent_effort(mut self, parent_effort: ThinkingEffort) -> Self {
+        self.parent_effort = Some(parent_effort);
+        self
+    }
+
+    /// Override whether Google returns thought summaries (`includeThoughts`) on this request.
+    pub const fn with_hide_thinking_summary(mut self, hide: bool) -> Self {
+        self.hide_thinking_summary = Some(hide);
+        self
+    }
+
+    /// Supply a per-request caller-owned Google `cachedContent` resource reference.
+    pub const fn with_cached_content(mut self, cached_content: &'a str) -> Self {
+        self.cached_content = Some(cached_content);
         self
     }
 }
@@ -188,12 +227,6 @@ pub fn encode_generate_content_request(
     plan: &ProviderRequestPlan,
 ) -> Result<EncodedGenerateContentRequest, GoogleError> {
     encode_generate_content_request_with_options(config, plan, &EncodeOptions::new())
-}
-
-struct ResolvedReplay {
-    signed_parts_by_msg_idx: HashMap<usize, Vec<GoogleSignedPartRecord>>,
-    correlations_by_logical: HashMap<LogicalCallId, GoogleCallCorrelation>,
-    stripped_foreign_attachments: usize,
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into a Google Gemini `GenerateContent` request.
@@ -476,14 +509,12 @@ pub fn encode_generate_content_request_with_options(
         );
     }
 
-    if let Some(gen_cfg) = build_generation_config(config, options.model_options)? {
+    if let Some(gen_cfg) = build_generation_config(config, model, options)? {
         body.insert("generationConfig".to_owned(), gen_cfg);
     }
 
-    if let Some(service_tier) = options
-        .model_options
-        .and_then(|model_options| encode_service_tier(model_options.service_tier))
-    {
+    let resolved_tier = effective_service_tier(config, options.model_options);
+    if let Some(service_tier) = encode_service_tier(resolved_tier) {
         body.insert(
             "serviceTier".to_owned(),
             Value::String(service_tier.to_owned()),
@@ -492,12 +523,16 @@ pub fn encode_generate_content_request_with_options(
 
     // Gemini handles implicit prompt caching automatically and binds explicit caching to
     // caller-managed `cachedContent` resources rather than per-request cache-retention TTL
-    // wire fields; preserve any configured `cachedContent` resource regardless of
-    // `ModelRequestOptions::cache_retention`.
-    if let Some(ref cached) = config.cached_content {
-        if !cached.trim().is_empty() {
-            body.insert("cachedContent".to_owned(), Value::String(cached.clone()));
-        }
+    // wire fields; validate any configured or per-request `cachedContent` reference fail-closed
+    // and reject conflicting request-level `systemInstruction` or `tools`.
+    let _effective_retention = effective_cache_retention(config, options.model_options);
+    if let Some(cached) = resolve_cached_content(
+        config,
+        options,
+        !system_parts.is_empty(),
+        !plan.tools.is_empty(),
+    )? {
+        body.insert("cachedContent".to_owned(), Value::String(cached));
     }
 
     let body_val = Value::Object(body);
@@ -517,300 +552,6 @@ pub fn encode_generate_content_request_with_options(
 
 fn user_text(text: &str) -> Value {
     json!({ "role": "user", "parts": [{ "text": text }] })
-}
-
-/// Parts of a model turn in the order in which the model wrote them.
-///
-/// The position in a signed record counts the logical items that are sent back: all signed items,
-/// and text and calls without a signature. Segmented records expand back into their verbatim wire
-/// pieces while advancing the logical index by one.
-fn encode_model_parts(
-    msg: &CanonicalMessage,
-    msg_idx: usize,
-    signed_records: &[GoogleSignedPartRecord],
-    image_plan: &mut RequestImagePlan,
-) -> Result<Vec<Value>, GoogleError> {
-    let mut signed: Vec<&GoogleSignedPartRecord> = signed_records.iter().collect();
-    signed.sort_by_key(|record| record.part_index);
-    let mut signed = signed.into_iter().peekable();
-
-    let mut parts: Vec<Value> = Vec::new();
-    let mut logical_index = 0usize;
-    for (block_idx, block) in msg.content.iter().enumerate() {
-        let mut part = match block {
-            ContentBlock::Text { text } if !text.is_empty() => json!({ "text": text }),
-            ContentBlock::ToolCall(spec) if spec.execution_owner == ExecutionOwner::Host => {
-                encode_function_call_part(spec)?
-            }
-            ContentBlock::ImageRef {
-                blob_ref,
-                media_type,
-            } => image_plan
-                .take(
-                    ImageSlotKey {
-                        message: msg_idx,
-                        block: block_idx,
-                        tool_result_part: None,
-                    },
-                    blob_ref,
-                    media_type,
-                )?
-                .into_content_part(),
-            ContentBlock::ArtifactRef {
-                blob_ref,
-                media_type,
-                label,
-            } => {
-                let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                json!({ "text": format!("[artifact: {display} ({media_type})]") })
-            }
-            ContentBlock::Redacted { reason, .. } => {
-                json!({ "text": format!("[redacted: {reason}]") })
-            }
-            // Signed thoughts come from the verified attachment. Foreign or unsigned reasoning
-            // is never sent as a thought or as plain text.
-            ContentBlock::Reasoning { .. }
-            | ContentBlock::Text { .. }
-            | ContentBlock::ToolCall(_)
-            | ContentBlock::ToolResult(_) => continue,
-        };
-
-        while let Some(record) =
-            signed.next_if(|record| record.part_index <= logical_index && is_whole_part(record))
-        {
-            push_signed_parts(&mut parts, record);
-            logical_index += 1;
-        }
-
-        let signature = signed
-            .next_if(|record| record.part_index == logical_index)
-            .filter(|record| signs_block(record, block));
-        match signature {
-            Some(record) if !record.segments.is_empty() => push_signed_parts(&mut parts, record),
-            Some(record) => {
-                if let Some(fields) = part.as_object_mut() {
-                    fields.insert(
-                        "thoughtSignature".to_owned(),
-                        Value::String(record.thought_signature.clone()),
-                    );
-                }
-                parts.push(part);
-            }
-            None => parts.push(part),
-        }
-        logical_index += 1;
-    }
-    for record in signed.filter(|record| is_whole_part(record)) {
-        push_signed_parts(&mut parts, record);
-    }
-    Ok(parts)
-}
-
-/// Whether the record holds all of its part, so that the history has no block for it.
-fn is_whole_part(record: &GoogleSignedPartRecord) -> bool {
-    match record.kind {
-        GoogleSignedPartKind::Thought => true,
-        GoogleSignedPartKind::Text => {
-            if record.segments.is_empty() {
-                record.text.as_deref().is_none_or(str::is_empty)
-            } else {
-                record
-                    .segments
-                    .iter()
-                    .all(|segment| segment.text.is_empty())
-            }
-        }
-        GoogleSignedPartKind::FunctionCall => false,
-    }
-}
-
-fn push_signed_parts(parts: &mut Vec<Value>, record: &GoogleSignedPartRecord) {
-    if record.segments.is_empty() {
-        let text = record.text.as_deref().unwrap_or_default();
-        parts.push(wire_part(
-            record.kind,
-            text,
-            Some(&record.thought_signature),
-        ));
-    } else {
-        for segment in &record.segments {
-            parts.push(wire_part(
-                record.kind,
-                &segment.text,
-                segment.thought_signature.as_deref(),
-            ));
-        }
-    }
-}
-
-fn wire_part(kind: GoogleSignedPartKind, text: &str, signature: Option<&str>) -> Value {
-    let mut part = Map::new();
-    if kind == GoogleSignedPartKind::Thought {
-        part.insert("thought".to_owned(), Value::Bool(true));
-    }
-    part.insert("text".to_owned(), Value::String(text.to_owned()));
-    if let Some(sig) = signature {
-        part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
-    }
-    Value::Object(part)
-}
-
-fn segments_match_text(segments: &[GoogleSignedSegment], expected: &str) -> bool {
-    let mut rest = expected;
-    for segment in segments {
-        let Some(next) = rest.strip_prefix(segment.text.as_str()) else {
-            return false;
-        };
-        rest = next;
-    }
-    rest.is_empty()
-}
-
-/// Whether the signature record was made for `block`.
-fn signs_block(record: &GoogleSignedPartRecord, block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Text { text } => {
-            record.kind == GoogleSignedPartKind::Text
-                && if record.segments.is_empty() {
-                    record.text.as_deref() == Some(text)
-                } else {
-                    record.text.as_deref().is_none_or(|full| full == text)
-                        && segments_match_text(&record.segments, text)
-                }
-        }
-        ContentBlock::ToolCall(_) => record.kind == GoogleSignedPartKind::FunctionCall,
-        _ => false,
-    }
-}
-
-fn encode_function_call_part(spec: &ToolCallSpec) -> Result<Value, GoogleError> {
-    if spec.tool_name.trim().is_empty() {
-        return Err(GoogleError::MalformedNativeCorrelation {
-            kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
-            logical_call_ids: vec![spec.logical_call_id],
-            native_call_id: spec
-                .provider_call_id
-                .as_ref()
-                .map(|id| scrub_error_label(id.as_str())),
-            detail: format!(
-                "cannot replay host functionCall ({}) with empty tool_name",
-                spec.logical_call_id
-            ),
-        });
-    }
-
-    let mut fc = Map::new();
-    fc.insert("name".to_owned(), Value::String(spec.tool_name.clone()));
-    fc.insert("args".to_owned(), spec.arguments_json.clone());
-    if let Some(native_id) = native_call_id(spec.provider_call_id.as_ref()) {
-        let trimmed = native_id.as_str().trim();
-        if !trimmed.is_empty() {
-            fc.insert("id".to_owned(), Value::String(trimmed.to_owned()));
-        }
-    }
-
-    Ok(json!({ "functionCall": fc }))
-}
-
-fn resolve_replay_attachments(
-    plan: &ProviderRequestPlan,
-    compat_key: &ReplayCompatibilityKey,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<ResolvedReplay, GoogleError> {
-    let mut signed_parts_by_msg_idx: HashMap<usize, Vec<GoogleSignedPartRecord>> = HashMap::new();
-    let mut correlations_by_logical: HashMap<LogicalCallId, GoogleCallCorrelation> = HashMap::new();
-    let mut stripped_foreign_attachments = 0usize;
-
-    for att in &plan.replay_attachments {
-        if att.owner.as_str() != PROVIDER_MODULE_ID || &att.compatibility_key != compat_key {
-            stripped_foreign_attachments += 1;
-            continue;
-        }
-        let Some(store) = replay_store else {
-            continue;
-        };
-
-        match att.replay_mode {
-            ReplayMode::SignedBlock => {
-                let Some(raw_bytes) = load_verified_payload(store, &att.payload_ref)? else {
-                    continue;
-                };
-                let payload: GoogleSignedBlocksPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|error| {
-                        GoogleError::ReplayIntegrityError(format!(
-                            "failed to decode SignedBlock payload {}: {error}",
-                            att.payload_ref
-                        ))
-                    })?;
-                if payload.parts.is_empty() {
-                    continue;
-                }
-                if let Some(target_idx) =
-                    find_reply_index(&plan.messages, &att.covered_entries, payload.turn_id)
-                {
-                    signed_parts_by_msg_idx
-                        .entry(target_idx)
-                        .or_default()
-                        .extend(payload.parts);
-                }
-            }
-
-            ReplayMode::CorrelationMetadata => {
-                let Some(raw_bytes) = load_verified_payload(store, &att.payload_ref)? else {
-                    continue;
-                };
-                let payload: GoogleCorrelationPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|error| {
-                        GoogleError::ReplayIntegrityError(format!(
-                            "failed to decode CorrelationMetadata payload {}: {error}",
-                            att.payload_ref
-                        ))
-                    })?;
-                for corr in payload.correlations {
-                    correlations_by_logical.insert(corr.logical_call_id, corr);
-                }
-            }
-
-            ReplayMode::AppendDelta | ReplayMode::ReplacePrefix | ReplayMode::NativeCompaction => {}
-        }
-    }
-
-    Ok(ResolvedReplay {
-        signed_parts_by_msg_idx,
-        correlations_by_logical,
-        stripped_foreign_attachments,
-    })
-}
-
-/// Index of the reply that a payload came with.
-///
-/// `covered_entries` are the entries of the request, so the reply is never one of them. It has
-/// the turn ID of the request, or else directly follows the last covered entry.
-fn find_reply_index(
-    messages: &[CanonicalMessage],
-    covered_entries: &[u64],
-    turn_id: TurnId,
-) -> Option<usize> {
-    let same_turn = messages
-        .iter()
-        .rposition(|msg| msg.role == MessageRole::Assistant && msg.turn_id == turn_id);
-    if same_turn.is_some() {
-        return same_turn;
-    }
-
-    let last_covered = *covered_entries.last()?;
-    let next_index = messages
-        .iter()
-        .position(|msg| msg.entry_id == last_covered)?
-        .checked_add(1)?;
-    // After a compaction the next message can be a later reply, which has another parent.
-    let is_reply = messages.get(next_index).is_some_and(|msg| {
-        msg.role == MessageRole::Assistant
-            && msg
-                .parent_entry_id
-                .is_none_or(|parent| parent == last_covered)
-    });
-    is_reply.then_some(next_index)
 }
 
 fn extract_host_call_order(

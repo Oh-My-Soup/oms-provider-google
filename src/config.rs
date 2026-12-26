@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    CacheRetention, EffortPolicy, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
+    SecretHandleId, ServiceTier, ThinkingEffort,
 };
 use oms_provider_support::retry::{
     DEFAULT_BASE_DELAY, DEFAULT_EMPTY_COMPLETION_RETRIES, DEFAULT_MAX_ATTEMPTS,
@@ -17,7 +18,7 @@ pub use oms_sdk::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::GoogleError;
+use crate::{error::GoogleError, thinking::resolve_google_thinking};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-google";
@@ -46,6 +47,9 @@ pub const MAX_MODEL_ID_LEN: usize = 128;
 
 /// Maximum length in bytes of [`GoogleGeminiConfig::api_base_url`].
 pub const MAX_API_BASE_URL_LEN: usize = 4_096;
+
+/// Maximum length in bytes of a Google `cachedContent` resource reference (`CS-37`).
+pub const MAX_CACHED_CONTENT_NAME_LEN: usize = 512;
 
 const MAX_ENDPOINT_URL_LEN: usize = MAX_API_BASE_URL_LEN + MAX_MODEL_ID_LEN + 64;
 
@@ -82,7 +86,7 @@ impl GoogleAuthMode {
     }
 }
 
-/// Thinking effort level for Gemini 2.5+/3+ `generationConfig.thinkingConfig.thinkingLevel`.
+/// Thinking effort level for Gemini 3+/4+ `generationConfig.thinkingConfig.thinkingLevel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GoogleThinkingLevel {
     #[serde(rename = "MINIMAL")]
@@ -93,6 +97,9 @@ pub enum GoogleThinkingLevel {
     Medium,
     #[serde(rename = "HIGH")]
     High,
+    /// Documented deepest level for Gemini 4 Hydrogen / Neon (`"xhigh"`).
+    #[serde(rename = "xhigh")]
+    Xhigh,
 }
 
 impl GoogleThinkingLevel {
@@ -102,6 +109,7 @@ impl GoogleThinkingLevel {
             Self::Low => "LOW",
             Self::Medium => "MEDIUM",
             Self::High => "HIGH",
+            Self::Xhigh => "xhigh",
         }
     }
 }
@@ -138,6 +146,38 @@ impl GoogleThinkingConfig {
             thinking_level: Some(level),
         }
     }
+
+    /// Construct a thinking config that explicitly disables thinking (`thinkingBudget: 0`,
+    /// `includeThoughts: false`) for Gemini 2.5 Flash / Flash-Lite models.
+    pub const fn disabled() -> Self {
+        Self {
+            include_thoughts: false,
+            thinking_budget: Some(0),
+            thinking_level: None,
+        }
+    }
+
+    /// Override whether Google returns human-readable thought summaries (`includeThoughts`).
+    pub const fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
+        self.include_thoughts = include_thoughts;
+        self
+    }
+
+    /// Resolve a model-aware [`GoogleThinkingConfig`] from a [`ThinkingEffort`].
+    pub fn from_effort(model: &str, effort: ThinkingEffort) -> Option<Self> {
+        resolve_google_thinking(model, EffortPolicy::Persistent(effort), None, false)
+            .thinking_config
+    }
+
+    /// Resolve a model-aware [`GoogleThinkingConfig`] from an [`EffortPolicy`] and optional parent
+    /// effort.
+    pub fn from_effort_policy(
+        model: &str,
+        policy: EffortPolicy,
+        parent_effort: Option<ThinkingEffort>,
+    ) -> Option<Self> {
+        resolve_google_thinking(model, policy, parent_effort, false).thinking_config
+    }
 }
 
 /// Configuration for [`crate::GoogleGeminiProvider`].
@@ -171,6 +211,19 @@ pub struct GoogleGeminiConfig {
     /// Optional `generationConfig.thinkingConfig`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<GoogleThinkingConfig>,
+    /// Optional model-aware [`EffortPolicy`] resolved into Gemini 2.5 `thinkingBudget` or Gemini
+    /// 3+/4+ `thinkingLevel` when [`Self::thinking`] is not pinned explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_policy: Option<EffortPolicy>,
+    /// When `true`, requests `includeThoughts: false` while preserving internal reasoning.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_thinking_summary: bool,
+    /// Default [`ServiceTier`] hint (overridden by non-default `ModelRequestOptions::service_tier`).
+    #[serde(default, skip_serializing_if = "is_default_service_tier")]
+    pub service_tier: ServiceTier,
+    /// Default [`CacheRetention`] hint (overridden by non-default `ModelRequestOptions::cache_retention`).
+    #[serde(default, skip_serializing_if = "is_default_cache_retention")]
+    pub cache_retention: CacheRetention,
     /// Optional caller-owned Google context-cache resource name (`cachedContent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
@@ -210,6 +263,30 @@ const fn default_true() -> bool {
     true
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_default_service_tier(tier: &ServiceTier) -> bool {
+    matches!(tier, ServiceTier::Default)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_default_cache_retention(retention: &CacheRetention) -> bool {
+    matches!(retention, CacheRetention::Default)
+}
+
 impl GoogleGeminiConfig {
     /// Create a new configuration with secure defaults (`RedirectPolicy::DenyAll`,
     /// `x-goog-api-key` brokered auth, SSE streaming enabled).
@@ -230,6 +307,10 @@ impl GoogleGeminiConfig {
             system_instruction_override: None,
             max_output_tokens: None,
             thinking: None,
+            effort_policy: None,
+            hide_thinking_summary: false,
+            service_tier: ServiceTier::Default,
+            cache_retention: CacheRetention::Default,
             cached_content: None,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -265,6 +346,38 @@ impl GoogleGeminiConfig {
 
     pub fn with_thinking(mut self, thinking: GoogleThinkingConfig) -> Self {
         self.thinking = Some(thinking);
+        self.effort_policy = None;
+        self
+    }
+
+    /// Configure a model-aware [`EffortPolicy`] resolved into Gemini 2.5 `thinkingBudget` or
+    /// Gemini 3+/4+ `thinkingLevel`. Clears any pinned static [`Self::thinking`].
+    pub fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
+        self.effort_policy = Some(effort_policy);
+        self.thinking = None;
+        self
+    }
+
+    /// Shorthand for `.with_effort_policy(EffortPolicy::Persistent(effort))`.
+    pub fn with_thinking_effort(self, effort: ThinkingEffort) -> Self {
+        self.with_effort_policy(EffortPolicy::Persistent(effort))
+    }
+
+    /// Request Google to omit human-readable thought summaries (`includeThoughts: false`).
+    pub const fn with_hide_thinking_summary(mut self, hide: bool) -> Self {
+        self.hide_thinking_summary = hide;
+        self
+    }
+
+    /// Configure a default [`ServiceTier`] hint (`Fast`/`UltraFast` -> `"priority"`, `Slow` -> `"flex"`).
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.service_tier = service_tier;
+        self
+    }
+
+    /// Configure a default [`CacheRetention`] hint alongside caller-owned `cachedContent` references.
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.cache_retention = cache_retention;
         self
     }
 
@@ -332,6 +445,9 @@ impl GoogleGeminiConfig {
             return Err(GoogleError::InvalidConfig(
                 "timeout_ms must be greater than zero".to_owned(),
             ));
+        }
+        if let Some(ref cached) = self.cached_content {
+            let _ = validate_cached_content_name(cached)?;
         }
         // RFC-0001 R19 / B5: Provider enforces strict redirect policies (DenyAll or SameOriginOnly).
         match &self.redirect_policy {
@@ -526,7 +642,49 @@ fn parse_and_validate_api_base_url(raw_base: &str) -> Result<(Url, bool), Google
     Ok((parsed, is_complete_endpoint))
 }
 
-fn parse_and_validate_raw_url(
+/// Strictly validate a caller-owned Google `cachedContent` resource reference fail-closed
+/// (`CS-34`, `CS-37`, `R19`).
+///
+/// Accepts opaque non-blank Google resource names such as `"cachedContents/abc123"` or
+/// `"projects/demo/locations/us-central1/cachedContents/abc123"` up to
+/// [`MAX_CACHED_CONTENT_NAME_LEN`] bytes, while rejecting blank strings, whitespace, control
+/// characters, path traversal (`..`), backslashes, and query/fragment delimiters (`?`, `#`).
+pub fn validate_cached_content_name(raw: &str) -> Result<&str, GoogleError> {
+    if raw.len() > MAX_CACHED_CONTENT_NAME_LEN {
+        return Err(GoogleError::InvalidConfig(format!(
+            "cachedContent must be at most {MAX_CACHED_CONTENT_NAME_LEN} bytes"
+        )));
+    }
+    if raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(GoogleError::InvalidConfig(
+            "cachedContent must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GoogleError::InvalidConfig(
+            "cachedContent must not be blank".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(GoogleError::InvalidConfig(
+            "cachedContent must not contain whitespace".to_owned(),
+        ));
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(GoogleError::InvalidConfig(
+            "cachedContent contains forbidden path traversal, query, or fragment characters"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn parse_and_validate_raw_url(
     raw_url: &str,
     max_len: usize,
     context: &str,

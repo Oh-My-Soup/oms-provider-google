@@ -1,5 +1,5 @@
 //! Comprehensive test suite for `oms-provider-google`
-//! (RFC-0001 v5 §§4.4 Slot 1, 5.2, 7 Phase 2, R9–R11, R19, B4).
+//! (RFC-0001 v5 §§4.4 Slot 1, 5.2, R9–R11, R19, B4).
 
 #![forbid(unsafe_code)]
 
@@ -2477,7 +2477,8 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
     );
 
     // Case 4: Unsigned chunks before a signed chunk never merge into the signed piece, repeated
-    // signatures stay separate wire parts, and trailing empty unsigned text chunks are ignored.
+    // signatures stay separate wire parts while retaining trailing held-back lookahead bytes on
+    // their own signed piece, and trailing empty unsigned text chunks are ignored.
     let control_frames = [
         json!({ "candidates": [{ "content": { "parts": [
             { "thought": true, "text": "Open " }
@@ -2489,7 +2490,7 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
             { "text": "Same ", "thoughtSignature": "sig_same_text" }
         ] } }] }),
         json!({ "candidates": [{ "content": { "parts": [
-            { "text": "sig.", "thoughtSignature": "sig_same_text" }
+            { "text": "sig <", "thoughtSignature": "sig_same_text" }
         ] } }] }),
         json!({ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
             { "text": "" }
@@ -2504,7 +2505,7 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
                 signature: Some("sig_open_thought".to_owned()),
             },
             ContentBlock::Text {
-                text: "Same sig.".to_owned(),
+                text: "Same sig <".to_owned(),
             },
         ]
     );
@@ -2514,7 +2515,7 @@ async fn unsigned_chunks_do_not_merge_into_already_signed_parts() {
             { "thought": true, "text": "Open " },
             { "thought": true, "text": "thought.", "thoughtSignature": "sig_open_thought" },
             { "text": "Same ", "thoughtSignature": "sig_same_text" },
-            { "text": "sig.", "thoughtSignature": "sig_same_text" }
+            { "text": "sig <", "thoughtSignature": "sig_same_text" }
         ])
     );
 

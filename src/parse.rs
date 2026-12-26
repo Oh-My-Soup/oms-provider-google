@@ -1,42 +1,53 @@
 //! Google Gemini `streamGenerateContent?alt=sse` SSE & JSON parser, verbatim
-//! `thoughtSignature` capture, safety/recitation isolation, usage accounting, and
+//! `thoughtSignature` capture, stream markup healing (`StreamMarkupHealer`), thinking-loop
+//! detection (`ThinkingLoopDetector`), safety/recitation isolation, usage accounting, and
 //! RFC-0001 B4 native function-call correlation validation.
 
-use std::collections::HashMap;
+mod finalize;
+mod finish;
+mod guards;
+mod pieces;
+mod stream;
+
+use std::collections::VecDeque;
 
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
-    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId,
+    ContentDigest, ProviderEvent, ProviderTurnResult, ReplayCompatibilityKey, TokenUsage, TurnId,
 };
-use oms_provider_support::{EventGate, scrub_error_label};
+use oms_provider_support::EventGate;
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::{
-    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{ERROR_FORMAT, GoogleError, MalformedCorrelationKind},
-    replay::{
-        GoogleCallCorrelation, GoogleCorrelationPayload, GoogleSignedBlocksPayload,
-        GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment, ReplayPayloadStore,
-        store_verified_payload,
+pub(crate) use self::stream::{GenerateContentStreamParser, StreamFinishError};
+use self::{
+    finalize::finalize_turn,
+    finish::{is_safety_or_refusal_finish_reason, parse_usage_metadata},
+    guards::{HealedEmitOrder, StreamGuardState},
+    pieces::{
+        ExplicitIdField, PartState, TextPiece, ThoughtOrigin, join_pieces, pieces_to_segments,
+        push_text_piece,
     },
 };
-
-mod finish;
-mod stream;
-
-pub use stream::parse_generate_content_stream;
-pub(crate) use stream::{GenerateContentStreamParser, StreamFinishError};
-
-use self::finish::{
-    aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
-    is_safety_or_refusal_finish_reason, parse_usage_metadata,
+pub use self::{
+    guards::{
+        GoogleStreamGuardsConfig, GoogleStreamHooks, HarmonyLeakHook, StreamHealEvent,
+        StreamHealHook, ThinkingLoopEvent, ThinkingLoopHook,
+    },
+    stream::{parse_generate_content_stream, parse_generate_content_stream_with_guards},
+};
+use crate::{
+    config::LogicalCallIdAllocator,
+    error::{ERROR_FORMAT, GoogleError},
+    replay::ReplayPayloadStore,
 };
 
-/// Contextual metadata needed to mint durable [`ReplayAttachment`]s during Gemini response parsing.
+/// Upper bound on queued empty-text `thoughtSignature` carriers deferred while
+/// [`oms_provider_support::stream_heal::StreamMarkupHealer`] holds visible lookahead bytes (`CS-37`).
+const MAX_TRAILING_EMPTY_TEXT_SIGNATURES: usize = 1_024;
+
+/// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s during Gemini
+/// response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseContext {
     pub turn_id: TurnId,
@@ -46,97 +57,80 @@ pub struct ParseContext {
     pub now_unix_ms: u64,
 }
 
-/// Tracks whether a Gemini `functionCall` omitted `"id"` (positional API version) or
-/// explicitly supplied `"id"` (including empty/whitespace which B4 rejects!).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExplicitIdField {
-    Omitted,
-    Explicit(String),
+/// Tracks whether the next emitted text part may coalesce into the preceding `PartState::Text`
+/// or must start a distinct part after a part boundary (`part_idx > 0`) or conflicting
+/// `thoughtSignature`, even if leading bytes are held back by `StreamMarkupHealer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TextCoalesceState {
+    #[default]
+    AllowCoalesce,
+    StartNewPart,
 }
 
-#[derive(Debug, Clone)]
-struct TextPiece {
-    text: String,
-    thought_signature: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-enum PartState {
-    Thought {
-        pieces: Vec<TextPiece>,
-    },
-    Text {
-        pieces: Vec<TextPiece>,
-    },
-    FunctionCall {
-        logical_call_id: LogicalCallId,
-        call_ordinal: usize,
-        raw_name: String,
-        explicit_id: ExplicitIdField,
-        arguments_json: Value,
-        thought_signature: Option<String>,
-    },
-}
-
-fn push_text_piece(pieces: &mut Vec<TextPiece>, piece: &str, thought_sig: Option<String>) {
-    if piece.is_empty() && thought_sig.is_none() {
-        return;
+impl TextCoalesceState {
+    const fn allows_coalesce(self) -> bool {
+        matches!(self, Self::AllowCoalesce)
     }
-    if thought_sig.is_none() {
-        if let Some(last) = pieces
-            .last_mut()
-            .filter(|last| last.thought_signature.is_none())
-        {
-            last.text.push_str(piece);
-            return;
-        }
-    }
-    pieces.push(TextPiece {
-        text: piece.to_owned(),
-        thought_signature: thought_sig,
-    });
 }
 
-fn join_pieces(pieces: &[TextPiece]) -> String {
-    let total_len: usize = pieces.iter().map(|piece| piece.text.len()).sum();
-    let mut joined = String::with_capacity(total_len);
-    for piece in pieces {
-        joined.push_str(&piece.text);
-    }
-    joined
+/// Tracks whether held-back bytes in `StreamMarkupHealer` belong strictly to the last emitted
+/// signed `TextPiece` (so flushing them extends that wire piece verbatim) or are detached from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HealerTailOwnership {
+    #[default]
+    Detached,
+    LastSignedPiece,
 }
 
-fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<GoogleSignedSegment> {
-    if pieces.len() <= 1 {
-        Vec::new()
-    } else {
-        pieces
-            .iter()
-            .map(|piece| GoogleSignedSegment {
-                text: piece.text.clone(),
-                thought_signature: piece.thought_signature.clone(),
-            })
-            .collect()
+impl HealerTailOwnership {
+    const fn extends_last_signed_piece(self) -> bool {
+        matches!(self, Self::LastSignedPiece)
     }
 }
 
 #[derive(Debug, Default)]
-struct StreamAccumulator {
-    acknowledged: bool,
-    response_id: Option<String>,
-    finish_reason: Option<String>,
-    prompt_block_reason: Option<String>,
-    prompt_block_message: Option<String>,
-    usage: Option<TokenUsage>,
+pub(super) struct StreamAccumulator {
+    pub(super) acknowledged: bool,
+    pub(super) response_id: Option<String>,
+    pub(super) finish_reason: Option<String>,
+    pub(super) prompt_block_reason: Option<String>,
+    pub(super) prompt_block_message: Option<String>,
+    pub(super) usage: Option<TokenUsage>,
     parts: Vec<PartState>,
     next_call_ordinal: usize,
-    seen_any_chunk: bool,
+    pub(super) seen_any_chunk: bool,
+    guards: StreamGuardState,
+    pending_text_signature: Option<String>,
+    /// Empty-text (`{"text": ""}`) `thoughtSignature` carriers received while the healer holds
+    /// visible lookahead bytes. They never attach onto earlier unsigned holdback or subsequent
+    /// unsigned text, and replay after the flushed holdback tail on boundary/EOF.
+    trailing_empty_text_signatures: VecDeque<String>,
+    active_text_signature: Option<String>,
+    healer_tail_ownership: HealerTailOwnership,
+    text_coalesce_state: TextCoalesceState,
 }
 
 impl StreamAccumulator {
+    pub(super) fn with_guards(config: GoogleStreamGuardsConfig, hooks: GoogleStreamHooks) -> Self {
+        Self {
+            guards: StreamGuardState::new(config, hooks),
+            ..Self::default()
+        }
+    }
+
     /// Whether the last chunk of a reply has arrived.
-    const fn has_end_marker(&self) -> bool {
+    pub(super) const fn has_end_marker(&self) -> bool {
         self.finish_reason.is_some() || self.prompt_block_reason.is_some()
+    }
+
+    /// Whether this response must be isolated as a prompt block or safety/refusal/malformed
+    /// termination in [`finalize_turn`].
+    pub(super) fn is_isolated_response(&self) -> bool {
+        self.prompt_block_reason.is_some()
+            || self
+                .finish_reason
+                .as_deref()
+                .is_some_and(is_safety_or_refusal_finish_reason)
     }
 }
 
@@ -163,7 +157,7 @@ async fn process_sse_data(
 }
 
 /// Parse a non-streaming Gemini JSON response (either a single `GenerateContentResponse`
-/// object or a JSON array of streamed response chunks).
+/// object or a JSON array of streamed response chunks) using default stream guards.
 pub async fn parse_generate_content_body(
     json_bytes: &[u8],
     ctx: &ParseContext,
@@ -171,8 +165,40 @@ pub async fn parse_generate_content_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
+    parse_generate_content_body_with_guards(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+/// Parse a non-streaming Gemini JSON response with explicit [`GoogleStreamGuardsConfig`] and
+/// [`GoogleStreamHooks`].
+pub async fn parse_generate_content_body_with_guards(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: GoogleStreamGuardsConfig,
+    hooks: GoogleStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, GoogleError> {
     let mut gate = EventGate::passthrough(event_tx);
-    parse_generate_content_body_with_gate(json_bytes, ctx, id_alloc, replay_store, &mut gate).await
+    parse_generate_content_body_with_gate(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        guards,
+        hooks,
+        &mut gate,
+    )
+    .await
 }
 
 pub(crate) async fn parse_generate_content_body_with_gate(
@@ -180,6 +206,8 @@ pub(crate) async fn parse_generate_content_body_with_gate(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: GoogleStreamGuardsConfig,
+    hooks: GoogleStreamHooks,
     gate: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, GoogleError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
@@ -193,39 +221,73 @@ pub(crate) async fn parse_generate_content_body_with_gate(
         GoogleError::MalformedResponse(format!("invalid Gemini JSON response body: {error}"))
     })?;
 
-    let mut acc = StreamAccumulator::default();
-    match &payload {
-        Value::Object(_) => {
-            ingest_chunk(&mut acc, &payload, ctx, id_alloc, gate).await?;
-        }
-        Value::Array(chunks) => {
-            for chunk in chunks {
-                ingest_chunk(&mut acc, chunk, ctx, id_alloc, gate).await?;
-            }
-        }
+    let chunks: &[Value] = match &payload {
+        Value::Object(_) => std::slice::from_ref(&payload),
+        Value::Array(chunks) => chunks.as_slice(),
         _ => {
             return Err(GoogleError::MalformedResponse(
                 "expected JSON object or array for Gemini response".to_owned(),
             ));
         }
-    }
+    };
 
-    if !acc.seen_any_chunk {
+    if chunks.is_empty() {
         return Err(GoogleError::MalformedResponse(
             "Gemini JSON response contained zero chunks".to_owned(),
         ));
     }
 
+    if is_isolated_json_chunks(chunks) {
+        let mut acc = StreamAccumulator::with_guards(
+            GoogleStreamGuardsConfig::disabled(),
+            GoogleStreamHooks::default(),
+        );
+        for chunk in chunks {
+            ingest_chunk_metadata(&mut acc, chunk)?;
+        }
+        if acc.is_isolated_response() {
+            return finalize_turn(acc, ctx, replay_store, gate).await;
+        }
+    }
+
+    let mut acc = StreamAccumulator::with_guards(guards, hooks);
+    for chunk in chunks {
+        ingest_chunk(&mut acc, chunk, ctx, id_alloc, gate).await?;
+    }
+
+    finish_stream_guards(&mut acc, ctx, gate).await?;
     finalize_turn(acc, ctx, replay_store, gate).await
 }
 
-async fn ingest_chunk(
-    acc: &mut StreamAccumulator,
-    chunk: &Value,
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    gate: &mut EventGate<'_>,
-) -> Result<(), GoogleError> {
+fn is_isolated_json_chunks(chunks: &[Value]) -> bool {
+    let mut prompt_blocked = false;
+    let mut last_finish_reason: Option<&str> = None;
+
+    for chunk in chunks {
+        if chunk
+            .get("promptFeedback")
+            .and_then(|pf| pf.get("blockReason"))
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty() && text != "BLOCK_REASON_UNSPECIFIED")
+        {
+            prompt_blocked = true;
+        }
+        if let Some(reason) = chunk
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|candidate| candidate.get("finishReason"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
+        {
+            last_finish_reason = Some(reason);
+        }
+    }
+
+    prompt_blocked || last_finish_reason.is_some_and(is_safety_or_refusal_finish_reason)
+}
+
+fn ingest_chunk_metadata(acc: &mut StreamAccumulator, chunk: &Value) -> Result<(), GoogleError> {
     if !chunk.is_object() {
         return Err(GoogleError::MalformedResponse(
             "expected Gemini response chunk to be a JSON object".to_owned(),
@@ -251,7 +313,6 @@ async fn ingest_chunk(
     {
         acc.response_id = Some(resp_id.to_owned());
     }
-    ensure_acknowledged(acc, ctx, gate).await?;
 
     // Check `promptFeedback.blockReason` (prompt-level safety/policy block).
     if let Some(pf) = chunk.get("promptFeedback") {
@@ -274,26 +335,43 @@ async fn ingest_chunk(
         }
     }
 
-    // Ingest primary candidate (`candidates[0]`).
-    if let Some(candidate) = chunk
+    if let Some(reason) = chunk
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
+        .and_then(|candidate| candidate.get("finishReason"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
     {
-        if let Some(parts_arr) = candidate
-            .pointer("/content/parts")
-            .and_then(Value::as_array)
-        {
-            for (part_idx, part) in parts_arr.iter().enumerate() {
-                ingest_part(acc, part, part_idx == 0, id_alloc, gate).await?;
-            }
-        }
-        if let Some(reason) = candidate
-            .get("finishReason")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
-        {
-            acc.finish_reason = Some(reason.to_owned());
+        acc.finish_reason = Some(reason.to_owned());
+    }
+
+    Ok(())
+}
+
+async fn ingest_chunk(
+    acc: &mut StreamAccumulator,
+    chunk: &Value,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    gate: &mut EventGate<'_>,
+) -> Result<(), GoogleError> {
+    ingest_chunk_metadata(acc, chunk)?;
+    ensure_acknowledged(acc, ctx, gate).await?;
+    if acc.is_isolated_response() {
+        return Ok(());
+    }
+
+    // Ingest primary candidate (`candidates[0]`).
+    if let Some(parts_arr) = chunk
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|candidate| candidate.pointer("/content/parts"))
+        .and_then(Value::as_array)
+    {
+        for (part_idx, part) in parts_arr.iter().enumerate() {
+            ingest_part(acc, part, part_idx == 0, ctx, id_alloc, gate).await?;
         }
     }
 
@@ -304,6 +382,7 @@ async fn ingest_part(
     acc: &mut StreamAccumulator,
     part: &Value,
     allow_coalesce: bool,
+    ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
@@ -315,9 +394,11 @@ async fn ingest_part(
 
     // 1. `functionCall` part
     if let Some(fc) = part.get("functionCall") {
+        flush_text_healer(acc, ctx, gate).await?;
+
         let logical_call_id = id_alloc.allocate()?;
         let call_ordinal = acc.next_call_ordinal;
-        acc.next_call_ordinal += 1;
+        acc.next_call_ordinal = acc.next_call_ordinal.saturating_add(1);
 
         let raw_name = fc
             .get("name")
@@ -333,11 +414,12 @@ async fn ingest_part(
             Some(_) => ExplicitIdField::Explicit(String::new()),
         };
 
-        let arguments_json = fc
+        let mut arguments_json = fc
             .get("args")
             .cloned()
             .filter(|value| !value.is_null())
             .unwrap_or_else(|| json!({}));
+        acc.guards.sanitize_tool_arguments(&mut arguments_json);
 
         if let Ok(args_str) = serde_json::to_string(&arguments_json) {
             if !args_str.is_empty() && args_str != "{}" {
@@ -366,7 +448,20 @@ async fn ingest_part(
     // 2. `thought: true` part (reasoning summary and/or signature-only thought part!)
     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
     if is_thought {
+        flush_text_healer(acc, ctx, gate).await?;
+
+        if !can_continue_thought_scanner(
+            acc.parts.last(),
+            thought_sig.as_deref(),
+            ThoughtOrigin::Native,
+            allow_coalesce,
+        ) {
+            acc.guards.reset_thinking_harmony_scanner();
+        }
+
         let piece = part.get("text").and_then(Value::as_str).unwrap_or("");
+        acc.guards.observe_reasoning(piece)?;
+
         if !piece.is_empty() {
             send_gate_event(
                 gate,
@@ -377,511 +472,387 @@ async fn ingest_part(
             .await?;
         }
 
-        // Keep consecutive streamed thought chunks inside one logical Reasoning block while
-        // preserving exact per-piece signature boundaries for replay (only coalescing adjacent
-        // unsigned chunks so signed and unsigned pieces are never merged together).
-        if allow_coalesce {
-            if let Some(PartState::Thought { pieces }) = acc.parts.last_mut() {
-                push_text_piece(pieces, piece, thought_sig);
-                return Ok(());
-            }
-        }
-        if !piece.is_empty() || thought_sig.is_some() {
-            acc.parts.push(PartState::Thought {
-                pieces: vec![TextPiece {
-                    text: piece.to_owned(),
-                    thought_signature: thought_sig,
-                }],
-            });
-        }
+        append_thought_part(
+            acc,
+            piece,
+            thought_sig,
+            ThoughtOrigin::Native,
+            allow_coalesce,
+        );
         return Ok(());
     }
 
-    // 3. Ordinary visible `text` part (may also carry a verbatim `thoughtSignature`).
+    // 3. Ordinary visible `text` part (may carry leaked markup healed by `StreamMarkupHealer`
+    //    and/or a verbatim `thoughtSignature`).
     if let Some(piece) = part.get("text").and_then(Value::as_str) {
-        if !piece.is_empty() {
+        let sig_conflicts = thought_sig.as_deref().is_some_and(|incoming| {
+            acc.pending_text_signature
+                .as_deref()
+                .is_some_and(|existing| existing != incoming)
+                || acc
+                    .active_text_signature
+                    .as_deref()
+                    .is_some_and(|existing| existing != incoming)
+                || acc
+                    .trailing_empty_text_signatures
+                    .back()
+                    .is_some_and(|existing| existing != incoming)
+        });
+        let starts_after_signed_text =
+            acc.active_text_signature.is_some() && thought_sig.is_none() && !piece.is_empty();
+        if !allow_coalesce || sig_conflicts {
+            flush_text_healer(acc, ctx, gate).await?;
+            acc.text_coalesce_state = TextCoalesceState::StartNewPart;
+        } else if starts_after_signed_text {
+            // Preserve active `StreamMarkupHealer` state mid-stream across signed->unsigned
+            // continuations while keeping unsigned chunks isolated from signed lookahead tails
+            // and clearing stale signature tracking when no healer state is pending.
+            acc.healer_tail_ownership = HealerTailOwnership::Detached;
+            if !acc.guards.has_pending_healer_state() {
+                acc.active_text_signature = None;
+            }
+        }
+
+        let effective_allow_coalesce = allow_coalesce && acc.text_coalesce_state.allows_coalesce();
+
+        if piece.is_empty() {
+            if let Some(sig) = thought_sig {
+                if acc.guards.has_visible_holdback() {
+                    if acc.trailing_empty_text_signatures.len()
+                        >= MAX_TRAILING_EMPTY_TEXT_SIGNATURES
+                    {
+                        if let Some(evicted) = acc.trailing_empty_text_signatures.pop_front() {
+                            append_text_part(acc, "", Some(evicted), effective_allow_coalesce);
+                        }
+                    }
+                    acc.trailing_empty_text_signatures.push_back(sig);
+                } else if acc.guards.has_pending_healer_state() {
+                    acc.active_text_signature = Some(sig.clone());
+                    acc.pending_text_signature = Some(sig);
+                    acc.healer_tail_ownership = HealerTailOwnership::Detached;
+                } else {
+                    acc.active_text_signature = Some(sig.clone());
+                    append_text_part(acc, "", Some(sig), effective_allow_coalesce);
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(ref incoming_sig) = thought_sig {
+            acc.active_text_signature = Some(incoming_sig.clone());
+        }
+
+        let had_pending_healer_state = acc.guards.has_pending_healer_state();
+        let guarded = acc.guards.push_text(piece)?;
+        let mut effective_sig = acc.pending_text_signature.take();
+        if let Some(incoming_sig) = thought_sig {
+            effective_sig = Some(incoming_sig);
+        }
+
+        if effective_sig.is_none() {
+            acc.healer_tail_ownership = HealerTailOwnership::Detached;
+            if guarded.exited_thinking
+                || (had_pending_healer_state && !acc.guards.has_pending_healer_state())
+            {
+                acc.active_text_signature = None;
+            }
+        }
+
+        let has_text = !guarded.chunk.text_delta.is_empty();
+        let has_thinking = !guarded.chunk.thinking_delta.is_empty();
+        let mut emitted_signed_text = false;
+
+        match guarded.order {
+            HealedEmitOrder::TextThenThinking => {
+                if has_text {
+                    let coalesce_text =
+                        drain_trailing_empty_signatures(acc, effective_allow_coalesce);
+                    let sig = effective_sig.take();
+                    emitted_signed_text = sig.is_some();
+                    emit_text_delta(acc, guarded.chunk.text_delta, sig, coalesce_text, ctx, gate)
+                        .await?;
+                }
+                if has_thinking {
+                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, gate)
+                        .await?;
+                    emitted_signed_text = false;
+                }
+                if !has_text && !acc.guards.has_pending_healer_state() {
+                    let _ = drain_trailing_empty_signatures(acc, effective_allow_coalesce);
+                }
+            }
+            HealedEmitOrder::ThinkingThenText => {
+                if has_thinking {
+                    emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, gate)
+                        .await?;
+                }
+                if has_text {
+                    let coalesce_text = drain_trailing_empty_signatures(
+                        acc,
+                        effective_allow_coalesce && !has_thinking,
+                    );
+                    let sig = effective_sig.take();
+                    emitted_signed_text = sig.is_some();
+                    emit_text_delta(acc, guarded.chunk.text_delta, sig, coalesce_text, ctx, gate)
+                        .await?;
+                } else if !acc.guards.has_pending_healer_state() {
+                    let _ = drain_trailing_empty_signatures(
+                        acc,
+                        effective_allow_coalesce && !has_thinking,
+                    );
+                }
+            }
+        }
+
+        acc.healer_tail_ownership = if emitted_signed_text && acc.guards.has_pending_healer_state()
+        {
+            HealerTailOwnership::LastSignedPiece
+        } else {
+            HealerTailOwnership::Detached
+        };
+
+        if let Some(remaining_sig) = effective_sig {
+            if acc.guards.has_pending_healer_state() {
+                acc.pending_text_signature = Some(remaining_sig);
+            } else {
+                append_text_part(acc, "", Some(remaining_sig), effective_allow_coalesce);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(super) async fn finish_stream_guards(
+    acc: &mut StreamAccumulator,
+    ctx: &ParseContext,
+    gate: &mut EventGate<'_>,
+) -> Result<(), GoogleError> {
+    if acc.is_isolated_response() {
+        return Ok(());
+    }
+    flush_text_healer(acc, ctx, gate).await?;
+    acc.guards.finish_loop_detector()?;
+    Ok(())
+}
+
+async fn flush_text_healer(
+    acc: &mut StreamAccumulator,
+    ctx: &ParseContext,
+    gate: &mut EventGate<'_>,
+) -> Result<(), GoogleError> {
+    let tail = acc.guards.flush_text()?;
+    let mut pending_sig = acc.pending_text_signature.take();
+    let trailing_empty_sigs: Vec<String> = acc.trailing_empty_text_signatures.drain(..).collect();
+    let flush_allow_coalesce = std::mem::take(&mut acc.text_coalesce_state).allows_coalesce();
+    let active_sig = acc.active_text_signature.take();
+    let tail_ownership = std::mem::take(&mut acc.healer_tail_ownership);
+
+    let emitted_thinking = !tail.thinking_delta.is_empty();
+    if emitted_thinking {
+        emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, gate).await?;
+    }
+    let emitted_text = !tail.text_delta.is_empty();
+    if emitted_text {
+        let can_extend_signed_piece = pending_sig.is_none()
+            && !emitted_thinking
+            && flush_allow_coalesce
+            && tail_ownership.extends_last_signed_piece()
+            && active_sig.is_some()
+            && matches!(
+                acc.parts.last(),
+                Some(PartState::Text { pieces })
+                    if pieces
+                        .last()
+                        .and_then(|piece| piece.thought_signature.as_deref())
+                        == active_sig.as_deref()
+            );
+        if can_extend_signed_piece {
+            ensure_acknowledged(acc, ctx, gate).await?;
             send_gate_event(
                 gate,
                 ProviderEvent::TextDelta {
-                    delta: piece.to_owned(),
+                    delta: tail.text_delta.clone(),
                 },
             )
             .await?;
-        }
-
-        if allow_coalesce {
             if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
-                push_text_piece(pieces, piece, thought_sig);
-                return Ok(());
+                if let Some(last_piece) = pieces.last_mut() {
+                    last_piece.text.push_str(&tail.text_delta);
+                }
             }
-        }
-        if !piece.is_empty() || thought_sig.is_some() {
-            acc.parts.push(PartState::Text {
-                pieces: vec![TextPiece {
-                    text: piece.to_owned(),
-                    thought_signature: thought_sig,
-                }],
-            });
-        }
-    }
-
-    Ok(())
-}
-
-async fn finalize_turn(
-    acc: StreamAccumulator,
-    ctx: &ParseContext,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-    gate: &mut EventGate<'_>,
-) -> Result<ProviderTurnResult, GoogleError> {
-    let usage = acc.usage.unwrap_or_default();
-    let has_usage = acc.usage.is_some();
-
-    // ------------------------------------------------------------------------
-    // Safety / Recitation / Prompt-Block / Malformed-Function-Call Isolation:
-    // Emit `ProviderEvent::RefusalDiagnostic` and isolate blocked content from
-    // canonical `assistant_content` and `tool_calls`!
-    // ------------------------------------------------------------------------
-    if let Some(ref block_reason) = acc.prompt_block_reason {
-        let msg = acc
-            .prompt_block_message
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map_or_else(
-                || format!("Prompt blocked by Gemini safety filter ({block_reason})"),
-                |detail| format!("Prompt blocked ({block_reason}): {detail}"),
-            );
-
-        send_gate_event(
-            gate,
-            ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: Some(block_reason.clone()),
-            },
-        )
-        .await?;
-        if has_usage {
-            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-        }
-
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
-            assistant_content: Vec::new(),
-            tool_calls: Vec::new(),
-            finish_reason: ProviderFinishReason::ContentFilter,
-            usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
-    }
-
-    if let Some(ref reason) = acc.finish_reason {
-        if is_safety_or_refusal_finish_reason(reason) {
-            let msg = format!("Gemini response isolated due to finishReason={reason}");
-            send_gate_event(
+            acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
+        } else {
+            emit_text_delta(
+                acc,
+                tail.text_delta,
+                pending_sig.take(),
+                flush_allow_coalesce && !emitted_thinking,
+                ctx,
                 gate,
-                ProviderEvent::RefusalDiagnostic {
-                    message: msg,
-                    provider_code: Some(reason.clone()),
-                },
             )
             .await?;
-            if has_usage {
-                send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-            }
-
-            let finish_reason = if is_malformed_finish_reason(reason) {
-                ProviderFinishReason::Error
-            } else {
-                ProviderFinishReason::ContentFilter
-            };
-
-            let result = ProviderTurnResult {
-                response_id: acc.response_id,
-                assistant_content: Vec::new(),
-                tool_calls: Vec::new(),
-                finish_reason,
-                usage,
-                replay_attachments: Vec::new(),
-                continuation: None,
-            };
-            send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-            return Ok(result);
         }
     }
-
-    // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
-    // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
-    // or produces replay attachments.
-    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
-        let assistant_content = broken_off_content(&acc.parts);
-
-        if has_usage {
-            send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-        }
-
-        let result = ProviderTurnResult {
-            response_id: acc.response_id,
-            assistant_content,
-            tool_calls: Vec::new(),
-            finish_reason,
-            usage,
-            replay_attachments: Vec::new(),
-            continuation: None,
-        };
-        send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
+    if let Some(remaining_sig) = pending_sig {
+        append_text_part(
+            acc,
+            "",
+            Some(remaining_sig),
+            flush_allow_coalesce && !emitted_thinking,
+        );
     }
-
-    // ------------------------------------------------------------------------
-    // RFC-0001 B4: Validate all `functionCall` parts in the batch BEFORE
-    // emitting ANY `ToolCallProposed` or `Completed` event!
-    // ------------------------------------------------------------------------
-    validate_function_call_batch(&acc.parts)?;
-
-    let mut assistant_content: Vec<ContentBlock> = Vec::new();
-    let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
-    let mut signed_parts: Vec<GoogleSignedPartRecord> = Vec::new();
-    let mut correlations: Vec<GoogleCallCorrelation> = Vec::new();
-    let mut has_host_tool_calls = false;
-
-    let mut part_index = 0usize;
-    for part in acc.parts {
-        let is_sent_back = match part {
-            PartState::Thought { pieces } => {
-                let text = join_pieces(&pieces);
-                let first_sig = pieces
-                    .iter()
-                    .find_map(|piece| piece.thought_signature.clone());
-                let has_sig = first_sig.is_some();
-                if let Some(ref sig) = first_sig {
-                    signed_parts.push(GoogleSignedPartRecord {
-                        part_index,
-                        kind: GoogleSignedPartKind::Thought,
-                        thought_signature: sig.clone(),
-                        text: Some(text.clone()),
-                        segments: pieces_to_segments(&pieces),
-                        tool_name: None,
-                        provider_call_id: None,
-                        logical_call_id: None,
-                    });
-                }
-                if !text.is_empty() || has_sig {
-                    assistant_content.push(ContentBlock::Reasoning {
-                        text,
-                        signature: first_sig,
-                    });
-                }
-                has_sig
-            }
-
-            PartState::Text { pieces } => {
-                let text = join_pieces(&pieces);
-                let first_sig = pieces
-                    .iter()
-                    .find_map(|piece| piece.thought_signature.clone());
-                let has_sig = first_sig.is_some();
-                if let Some(ref sig) = first_sig {
-                    signed_parts.push(GoogleSignedPartRecord {
-                        part_index,
-                        kind: GoogleSignedPartKind::Text,
-                        thought_signature: sig.clone(),
-                        text: Some(text.clone()),
-                        segments: pieces_to_segments(&pieces),
-                        tool_name: None,
-                        provider_call_id: None,
-                        logical_call_id: None,
-                    });
-                }
-                let non_empty = !text.is_empty();
-                if non_empty {
-                    assistant_content.push(ContentBlock::Text { text });
-                }
-                non_empty || has_sig
-            }
-
-            PartState::FunctionCall {
-                logical_call_id,
-                call_ordinal,
-                raw_name,
-                explicit_id,
-                arguments_json,
-                thought_signature,
-            } => {
-                let provider_call_id = match explicit_id {
-                    ExplicitIdField::Omitted => None,
-                    ExplicitIdField::Explicit(raw) => {
-                        let trimmed = raw.trim();
-                        Some(ProviderCallId::new(trimmed).map_err(|error| {
-                            GoogleError::MalformedNativeCorrelation {
-                                kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                                logical_call_ids: vec![logical_call_id],
-                                native_call_id: Some(scrub_error_label(trimmed)),
-                                detail: format!("invalid explicit functionCall.id: {error}"),
-                            }
-                        })?)
-                    }
-                };
-
-                if let Some(sig) = thought_signature {
-                    signed_parts.push(GoogleSignedPartRecord {
-                        part_index,
-                        kind: GoogleSignedPartKind::FunctionCall,
-                        thought_signature: sig,
-                        text: None,
-                        segments: Vec::new(),
-                        tool_name: Some(raw_name.clone()),
-                        provider_call_id: provider_call_id
-                            .as_ref()
-                            .map(|id| id.as_str().to_owned()),
-                        logical_call_id: Some(logical_call_id),
-                    });
-                }
-
-                correlations.push(GoogleCallCorrelation {
-                    logical_call_id,
-                    provider_call_id: provider_call_id.clone(),
-                    tool_name: raw_name.clone(),
-                    call_ordinal,
-                    execution_owner: ExecutionOwner::Host,
-                });
-
-                let spec = ToolCallSpec {
-                    logical_call_id,
-                    provider_call_id,
-                    provider_item_id: None,
-                    execution_owner: ExecutionOwner::Host,
-                    tool_name: raw_name,
-                    arguments_json,
-                };
-                has_host_tool_calls = true;
-                assistant_content.push(ContentBlock::ToolCall(spec.clone()));
-                tool_calls.push(spec);
-                true
-            }
-        };
-        part_index += usize::from(is_sent_back);
+    let mut coalesce_trailing = emitted_text || (flush_allow_coalesce && !emitted_thinking);
+    for trailing_sig in trailing_empty_sigs {
+        append_text_part(acc, "", Some(trailing_sig), coalesce_trailing);
+        coalesce_trailing = true;
     }
-
-    // Batch passed B4 validation cleanly: emit ToolCallProposed in canonical order.
-    for spec in &tool_calls {
-        send_gate_event(gate, ProviderEvent::ToolCallProposed(spec.clone())).await?;
-    }
-
-    if has_usage {
-        send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
-    }
-
-    let replay_attachments = build_replay_attachments(
-        ctx,
-        acc.response_id.as_deref(),
-        signed_parts,
-        correlations,
-        replay_store,
-    )?;
-    for att in &replay_attachments {
-        send_gate_event(gate, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
-    }
-
-    let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
-
-    let result = ProviderTurnResult {
-        response_id: acc.response_id,
-        assistant_content,
-        tool_calls,
-        finish_reason,
-        usage,
-        replay_attachments,
-        continuation: None,
-    };
-
-    send_gate_event(gate, ProviderEvent::Completed(result.clone())).await?;
-    Ok(result)
-}
-
-/// Text and unsigned reasoning of a reply that was broken off, without its calls.
-fn broken_off_content(parts: &[PartState]) -> Vec<ContentBlock> {
-    let mut content: Vec<ContentBlock> = Vec::new();
-    for part in parts {
-        let (PartState::Text { pieces } | PartState::Thought { pieces }) = part else {
-            continue;
-        };
-        let text = join_pieces(pieces);
-        if text.is_empty() {
-            continue;
-        }
-
-        content.push(if matches!(part, PartState::Text { .. }) {
-            ContentBlock::Text { text }
-        } else {
-            ContentBlock::Reasoning {
-                text,
-                signature: None,
-            }
-        });
-    }
-    content
-}
-
-/// Strictly enforce RFC-0001 B4 on all `functionCall` parts in the batch:
-/// - Every `functionCall` MUST have a non-empty, non-whitespace `name`.
-/// - Whenever Gemini emits an explicit `functionCall.id`, it MUST be non-empty, valid, and
-///   unique across the entire batch (duplicate explicit IDs reject the whole batch before execution!).
-/// - When Gemini API versions omit `functionCall.id`, positional correlation metadata is used
-///   without fabricating synthetic native IDs.
-fn validate_function_call_batch(parts: &[PartState]) -> Result<(), GoogleError> {
-    let mut explicit_id_order: Vec<String> = Vec::new();
-    let mut logical_ids_by_explicit: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
-
-    for part in parts {
-        let PartState::FunctionCall {
-            logical_call_id,
-            raw_name,
-            explicit_id,
-            ..
-        } = part
-        else {
-            continue;
-        };
-
-        if raw_name.trim().is_empty() {
-            return Err(GoogleError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyFunctionName,
-                logical_call_ids: vec![*logical_call_id],
-                native_call_id: match explicit_id {
-                    ExplicitIdField::Explicit(id) if !id.trim().is_empty() => {
-                        Some(scrub_error_label(id.trim()))
-                    }
-                    _ => None,
-                },
-                detail: format!(
-                    "functionCall ({logical_call_id}) missing or empty function name; batch rejected before execution"
-                ),
-            });
-        }
-
-        if let ExplicitIdField::Explicit(raw_id) = explicit_id {
-            let trimmed = raw_id.trim();
-            if trimmed.is_empty() {
-                return Err(GoogleError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                    logical_call_ids: vec![*logical_call_id],
-                    native_call_id: None,
-                    detail: format!(
-                        "functionCall `{}` ({logical_call_id}) supplied empty explicit id; batch rejected before execution",
-                        scrub_error_label(raw_name)
-                    ),
-                });
-            }
-            if let Err(err) = ProviderCallId::new(trimmed) {
-                return Err(GoogleError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::EmptyExplicitCallId,
-                    logical_call_ids: vec![*logical_call_id],
-                    native_call_id: Some(scrub_error_label(trimmed)),
-                    detail: format!(
-                        "functionCall `{}` ({logical_call_id}) supplied invalid explicit id: {err}",
-                        scrub_error_label(raw_name)
-                    ),
-                });
-            }
-
-            let entry = logical_ids_by_explicit
-                .entry(trimmed.to_owned())
-                .or_insert_with(|| {
-                    explicit_id_order.push(trimmed.to_owned());
-                    Vec::new()
-                });
-            entry.push(*logical_call_id);
-        }
-    }
-
-    for native_id in explicit_id_order {
-        if let Some(logical_ids) = logical_ids_by_explicit.get(&native_id) {
-            if logical_ids.len() > 1 {
-                return Err(GoogleError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::DuplicateExplicitCallId,
-                    logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(scrub_error_label(&native_id)),
-                    detail: format!(
-                        "duplicate explicit Gemini functionCall.id `{}` across {} calls ({:?}); batch rejected before execution",
-                        scrub_error_label(&native_id),
-                        logical_ids.len(),
-                        logical_ids
-                    ),
-                });
-            }
-        }
-    }
-
     Ok(())
 }
 
-fn build_replay_attachments(
-    ctx: &ParseContext,
-    response_id: Option<&str>,
-    signed_parts: Vec<GoogleSignedPartRecord>,
-    correlations: Vec<GoogleCallCorrelation>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<Vec<ReplayAttachment>, GoogleError> {
-    let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
-    let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-        .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
-
-    let mut attachments = Vec::new();
-
-    if !signed_parts.is_empty() {
-        let payload = GoogleSignedBlocksPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            parts: signed_parts,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| GoogleError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:thought_signatures", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::SignedBlock,
-        });
+/// Emit any deferred empty-text `thoughtSignature` carriers without attaching them onto
+/// subsequent unsigned or differently signed text deltas. Returns the `allow_coalesce` flag for
+/// the text delta emitted immediately afterward.
+fn drain_trailing_empty_signatures(acc: &mut StreamAccumulator, mut allow_coalesce: bool) -> bool {
+    while let Some(trailing_sig) = acc.trailing_empty_text_signatures.pop_front() {
+        append_text_part(acc, "", Some(trailing_sig), allow_coalesce);
+        allow_coalesce = true;
     }
-
-    if !correlations.is_empty() {
-        let payload = GoogleCorrelationPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            correlations,
-        };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|error| GoogleError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner,
-            format_version,
-            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::CorrelationMetadata,
-        });
-    }
-
-    Ok(attachments)
+    allow_coalesce
 }
 
-async fn ensure_acknowledged(
+async fn emit_healed_thinking_delta(
+    acc: &mut StreamAccumulator,
+    delta: String,
+    ctx: &ParseContext,
+    gate: &mut EventGate<'_>,
+) -> Result<(), GoogleError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    ensure_acknowledged(acc, ctx, gate).await?;
+    send_gate_event(
+        gate,
+        ProviderEvent::ReasoningDelta {
+            delta: delta.clone(),
+        },
+    )
+    .await?;
+    append_thought_part(acc, &delta, None, ThoughtOrigin::Healed, true);
+    Ok(())
+}
+
+async fn emit_text_delta(
+    acc: &mut StreamAccumulator,
+    delta: String,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+    ctx: &ParseContext,
+    gate: &mut EventGate<'_>,
+) -> Result<(), GoogleError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    ensure_acknowledged(acc, ctx, gate).await?;
+    send_gate_event(
+        gate,
+        ProviderEvent::TextDelta {
+            delta: delta.clone(),
+        },
+    )
+    .await?;
+    append_text_part(acc, &delta, thought_sig, allow_coalesce);
+    Ok(())
+}
+
+fn can_continue_thought_scanner(
+    last_part: Option<&PartState>,
+    thought_sig: Option<&str>,
+    origin: ThoughtOrigin,
+    allow_coalesce: bool,
+) -> bool {
+    allow_coalesce
+        && matches!(
+            last_part,
+            Some(PartState::Thought {
+                pieces,
+                origin: existing_origin,
+            }) if *existing_origin == origin
+                && !pieces.last().is_some_and(|last| {
+                    last.thought_signature
+                        .as_deref()
+                        .zip(thought_sig)
+                        .is_some_and(|(existing, incoming)| existing != incoming)
+                })
+        )
+}
+
+fn append_thought_part(
+    acc: &mut StreamAccumulator,
+    piece: &str,
+    thought_sig: Option<String>,
+    origin: ThoughtOrigin,
+    allow_coalesce: bool,
+) {
+    // Keep consecutive streamed thought chunks of the same origin inside one logical Reasoning
+    // block while preserving exact per-piece signature boundaries for replay (never merging
+    // distinct parts within the same chunk, mixing native and healer-routed reasoning, or
+    // merging signed and unsigned chunks together).
+    if allow_coalesce {
+        if let Some(PartState::Thought {
+            pieces,
+            origin: existing_origin,
+        }) = acc.parts.last_mut()
+        {
+            if *existing_origin == origin {
+                push_text_piece(pieces, piece, thought_sig);
+                return;
+            }
+        }
+    }
+    if !piece.is_empty() || thought_sig.is_some() {
+        acc.parts.push(PartState::Thought {
+            pieces: vec![TextPiece {
+                text: piece.to_owned(),
+                thought_signature: thought_sig,
+            }],
+            origin,
+        });
+    }
+}
+
+fn append_text_part(
+    acc: &mut StreamAccumulator,
+    piece: &str,
+    thought_sig: Option<String>,
+    allow_coalesce: bool,
+) {
+    let is_unsigned = thought_sig.is_none();
+    if allow_coalesce {
+        if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
+            push_text_piece(pieces, piece, thought_sig);
+            if is_unsigned {
+                acc.active_text_signature = None;
+            }
+            acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
+            return;
+        }
+    }
+    if !piece.is_empty() || thought_sig.is_some() {
+        acc.parts.push(PartState::Text {
+            pieces: vec![TextPiece {
+                text: piece.to_owned(),
+                thought_signature: thought_sig,
+            }],
+        });
+        if is_unsigned {
+            acc.active_text_signature = None;
+        }
+        acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
+    }
+}
+
+pub(super) async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     gate: &mut EventGate<'_>,
@@ -900,7 +871,7 @@ async fn ensure_acknowledged(
     Ok(())
 }
 
-async fn send_gate_event(
+pub(super) async fn send_gate_event(
     gate: &mut EventGate<'_>,
     event: ProviderEvent,
 ) -> Result<(), GoogleError> {

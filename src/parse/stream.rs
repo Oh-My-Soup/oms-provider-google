@@ -7,7 +7,10 @@ use oms_provider_support::{
 };
 use tokio::sync::mpsc;
 
-use super::{ParseContext, StreamAccumulator, finalize_turn, process_sse_data};
+use super::{
+    GoogleStreamGuardsConfig, GoogleStreamHooks, ParseContext, StreamAccumulator, finalize_turn,
+    finish_stream_guards, process_sse_data,
+};
 use crate::{config::LogicalCallIdAllocator, error::GoogleError, replay::ReplayPayloadStore};
 
 /// Typed stream-finalization error separating pre-`finishReason` premature EOF (retryable
@@ -34,6 +37,16 @@ pub(crate) struct GenerateContentStreamParser {
 }
 
 impl GenerateContentStreamParser {
+    /// Construct a streaming parser with explicit [`GoogleStreamGuardsConfig`] and
+    /// [`GoogleStreamHooks`].
+    pub(crate) fn with_guards(config: GoogleStreamGuardsConfig, hooks: GoogleStreamHooks) -> Self {
+        Self {
+            decoder: SseDecoder::default(),
+            acc: StreamAccumulator::with_guards(config, hooks),
+            done: false,
+        }
+    }
+
     /// Parse the next bytes and emit events through `gate`. Returns `true` after `[DONE]`, and
     /// ignores everything after that.
     pub(crate) async fn push_chunk_with_gate(
@@ -53,7 +66,8 @@ impl GenerateContentStreamParser {
         Ok(self.done)
     }
 
-    /// Flush any trailing frame and finalize the turn through `gate`.
+    /// Flush any trailing frame, finalize active stream guards, and finalize the turn through
+    /// `gate`.
     pub(crate) async fn finish_with_gate(
         mut self,
         ctx: &ParseContext,
@@ -87,6 +101,9 @@ impl GenerateContentStreamParser {
                 ),
             ));
         }
+        finish_stream_guards(&mut self.acc, ctx, gate)
+            .await
+            .map_err(StreamFinishError::Fatal)?;
         finalize_turn(self.acc, ctx, replay_store, gate)
             .await
             .map_err(StreamFinishError::Fatal)
@@ -119,13 +136,36 @@ pub async fn parse_generate_content_stream(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, GoogleError> {
+    parse_generate_content_stream_with_guards(
+        sse_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        GoogleStreamGuardsConfig::default(),
+        GoogleStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+/// Parse a Gemini `streamGenerateContent?alt=sse` SSE stream with explicit
+/// [`GoogleStreamGuardsConfig`] and [`GoogleStreamHooks`].
+pub async fn parse_generate_content_stream_with_guards(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    guards: GoogleStreamGuardsConfig,
+    hooks: GoogleStreamHooks,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, GoogleError> {
     if sse_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(limit_error(SseBodyError::BodyTooLong {
             length: sse_bytes.len(),
         }));
     }
     let mut gate = EventGate::passthrough(event_tx);
-    let mut parser = GenerateContentStreamParser::default();
+    let mut parser = GenerateContentStreamParser::with_guards(guards, hooks);
     parser
         .push_chunk_with_gate(sse_bytes, ctx, id_alloc, &mut gate)
         .await?;

@@ -2,21 +2,28 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R13, R19, B4, B5).
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
-    ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, ReplayMode,
+    CacheRetention, CredentialScope, EffortPolicy, HttpBrokerRequest, LogicalCallId,
+    ModelRequestOptions, ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult, ReplayMode, ServiceTier, ThinkingEffort,
 };
 use oms_provider_support::{
     ProjectionOutline, ResponseBody, estimate_plan_tokens, parse_error_json,
     retry::{
-        EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
+        EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError, RetryPolicy,
         RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker, classify_http_response,
         classify_turn_completion, is_retryable_http_status, is_retryable_sdk_error,
         run_pre_delta_turn,
     },
+    stream_heal::StreamHealConfig,
+    thinking_loop::ThinkingLoopConfig,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -32,11 +39,85 @@ use crate::{
     },
     error::{ERROR_FORMAT, GoogleError, is_google_context_overflow},
     parse::{
-        GenerateContentStreamParser, ParseContext, StreamFinishError,
-        parse_generate_content_body_with_gate,
+        GenerateContentStreamParser, GoogleStreamGuardsConfig, GoogleStreamHooks, ParseContext,
+        StreamFinishError, parse_generate_content_body_with_gate,
+    },
+    quota::{
+        GoogleQuotaFetcher, GoogleQuotaSnapshot, QuotaObserver, parse_google_quota_error_body,
+        parse_google_rate_limit_headers,
     },
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
+
+/// Additive per-turn options combining canonical [`ModelRequestOptions`] with Google-specific
+/// overrides (`EffortPolicy`, `parent_effort`, `hide_thinking_summary`, `cachedContent`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GoogleTurnOptions {
+    pub model_options: ModelRequestOptions,
+    pub effort_policy: Option<EffortPolicy>,
+    pub parent_effort: Option<ThinkingEffort>,
+    pub hide_thinking_summary: Option<bool>,
+    pub cached_content: Option<String>,
+}
+
+impl GoogleTurnOptions {
+    /// Construct default [`GoogleTurnOptions`].
+    pub const fn new() -> Self {
+        Self {
+            model_options: ModelRequestOptions::new(),
+            effort_policy: None,
+            parent_effort: None,
+            hide_thinking_summary: None,
+            cached_content: None,
+        }
+    }
+
+    /// Wrap canonical [`ModelRequestOptions`].
+    pub const fn from_model_options(model_options: ModelRequestOptions) -> Self {
+        Self {
+            model_options,
+            effort_policy: None,
+            parent_effort: None,
+            hide_thinking_summary: None,
+            cached_content: None,
+        }
+    }
+
+    /// Set canonical [`ModelRequestOptions`].
+    pub fn with_model_options(mut self, model_options: ModelRequestOptions) -> Self {
+        self.model_options = model_options;
+        self
+    }
+
+    /// Set a per-turn model-aware [`EffortPolicy`].
+    pub const fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
+        self.effort_policy = Some(effort_policy);
+        self
+    }
+
+    /// Shorthand for `.with_effort_policy(EffortPolicy::Persistent(effort))`.
+    pub const fn with_thinking_effort(self, effort: ThinkingEffort) -> Self {
+        self.with_effort_policy(EffortPolicy::Persistent(effort))
+    }
+
+    /// Set parent session [`ThinkingEffort`] used when `effort_policy` is [`EffortPolicy::Inherit`].
+    pub const fn with_parent_effort(mut self, parent_effort: ThinkingEffort) -> Self {
+        self.parent_effort = Some(parent_effort);
+        self
+    }
+
+    /// Override `includeThoughts` summary visibility for this turn.
+    pub const fn with_hide_thinking_summary(mut self, hide: bool) -> Self {
+        self.hide_thinking_summary = Some(hide);
+        self
+    }
+
+    /// Attach a per-turn caller-owned Google `cachedContent` resource reference.
+    pub fn with_cached_content(mut self, cached_content: impl Into<String>) -> Self {
+        self.cached_content = Some(cached_content.into());
+        self
+    }
+}
 
 /// Google Gemini `GenerateContent` API provider (OMS v2 Slot 1).
 ///
@@ -48,6 +129,9 @@ use crate::{
 ///   host broker with explicit [`oms_contracts::RedirectPolicy`] enforcement (default `DenyAll`).
 /// - Performs bounded pre-delta transient HTTP and empty-completion retries ONLY before any
 ///   observable assistant output delta has been emitted (`R9`, `R13`).
+/// - Wires [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] and
+///   [`oms_provider_support::stream_heal::StreamMarkupHealer`] on streamed/JSON responses and
+///   passively captures rate-limit / quota snapshots for `oms usage` / `/usage`.
 pub struct GoogleGeminiProvider {
     config: GoogleGeminiConfig,
     http_broker: Arc<dyn HttpCredentialBroker>,
@@ -57,6 +141,10 @@ pub struct GoogleGeminiProvider {
     image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     logical_call_ids: LogicalCallIdAllocator,
+    stream_guards: GoogleStreamGuardsConfig,
+    stream_hooks: GoogleStreamHooks,
+    last_quota: Arc<Mutex<Option<GoogleQuotaSnapshot>>>,
+    quota_observer: Option<QuotaObserver>,
 }
 
 impl GoogleGeminiProvider {
@@ -76,6 +164,10 @@ impl GoogleGeminiProvider {
             image_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
+            stream_guards: GoogleStreamGuardsConfig::default(),
+            stream_hooks: GoogleStreamHooks::default(),
+            last_quota: Arc::new(Mutex::new(None)),
+            quota_observer: None,
         })
     }
 
@@ -109,6 +201,70 @@ impl GoogleGeminiProvider {
         self
     }
 
+    /// Override the bounded pre-delta [`RetryPolicy`] used for transient HTTP errors and benign
+    /// empty completions.
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
+        self
+    }
+
+    /// Configure a model-aware [`EffortPolicy`] on the provider.
+    pub fn with_effort_policy(mut self, effort_policy: EffortPolicy) -> Self {
+        self.config = self.config.with_effort_policy(effort_policy);
+        self
+    }
+
+    /// Configure a pinned [`ThinkingEffort`] resolved model-aware on the provider.
+    pub fn with_thinking_effort(mut self, effort: ThinkingEffort) -> Self {
+        self.config = self.config.with_thinking_effort(effort);
+        self
+    }
+
+    /// Configure default [`ServiceTier`] hint on the provider.
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.config.service_tier = service_tier;
+        self
+    }
+
+    /// Configure default [`CacheRetention`] hint on the provider.
+    pub const fn with_cache_retention(mut self, cache_retention: CacheRetention) -> Self {
+        self.config.cache_retention = cache_retention;
+        self
+    }
+
+    /// Configure [`GoogleStreamGuardsConfig`] controlling [`oms_provider_support::stream_heal::StreamMarkupHealer`]
+    /// and [`oms_provider_support::thinking_loop::ThinkingLoopDetector`].
+    pub const fn with_stream_guards(mut self, guards: GoogleStreamGuardsConfig) -> Self {
+        self.stream_guards = guards;
+        self
+    }
+
+    /// Override or disable [`StreamHealConfig`] on streamed responses.
+    pub const fn with_stream_heal_config(mut self, config: Option<StreamHealConfig>) -> Self {
+        self.stream_guards.stream_heal = config;
+        self
+    }
+
+    /// Override or disable [`ThinkingLoopConfig`] on streamed responses.
+    pub const fn with_thinking_loop_config(mut self, config: Option<ThinkingLoopConfig>) -> Self {
+        self.stream_guards.thinking_loop = config;
+        self
+    }
+
+    /// Attach diagnostic [`GoogleStreamHooks`] invoked on thinking loops, healed markup, and
+    /// Harmony leakage.
+    pub fn with_stream_hooks(mut self, hooks: GoogleStreamHooks) -> Self {
+        self.stream_hooks = hooks;
+        self
+    }
+
+    /// Subscribe a live [`QuotaObserver`] invoked whenever a response yields a rate-limit or
+    /// quota snapshot.
+    pub fn with_quota_observer(mut self, observer: QuotaObserver) -> Self {
+        self.quota_observer = Some(observer);
+        self
+    }
+
     /// Start internal [`LogicalCallId`] allocation from a specific checked ID (e.g., on resume).
     pub fn with_initial_logical_call_id(mut self, first_id: LogicalCallId) -> Self {
         self.logical_call_ids = LogicalCallIdAllocator::new(first_id);
@@ -116,13 +272,39 @@ impl GoogleGeminiProvider {
     }
 
     /// Borrow the provider's immutable configuration.
-    pub fn config(&self) -> &GoogleGeminiConfig {
+    pub const fn config(&self) -> &GoogleGeminiConfig {
         &self.config
     }
 
+    /// Return the active [`GoogleStreamGuardsConfig`].
+    pub const fn stream_guards(&self) -> GoogleStreamGuardsConfig {
+        self.stream_guards
+    }
+
     /// Access the provider's [`ReplayPayloadStore`] backing immutable `ReplayAttachment`s.
-    pub fn replay_store(&self) -> &Arc<dyn ReplayPayloadStore> {
+    pub const fn replay_store(&self) -> &Arc<dyn ReplayPayloadStore> {
         &self.replay_store
+    }
+
+    /// Return the most recent [`GoogleQuotaSnapshot`] passively captured from upstream HTTP
+    /// response headers or `429 QuotaFailure` payloads, if any.
+    pub fn last_quota_snapshot(&self) -> Option<GoogleQuotaSnapshot> {
+        self.last_quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Construct a brokered [`GoogleQuotaFetcher`] bound to this provider's configuration,
+    /// [`HttpCredentialBroker`], [`EpochProvider`], and [`Clock`] for active `oms usage` / `/usage`
+    /// queries.
+    pub fn quota_fetcher(&self) -> GoogleQuotaFetcher {
+        GoogleQuotaFetcher::from_validated(
+            self.config.clone(),
+            Arc::clone(&self.http_broker),
+            Arc::clone(&self.epoch_provider),
+            Arc::clone(&self.clock),
+        )
     }
 
     /// Build the brokered [`HttpBrokerRequest`] for an encoded Gemini `GenerateContent` request.
@@ -215,7 +397,7 @@ impl GoogleGeminiProvider {
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, GoogleError> {
-        self.stream_turn_with_options_typed(plan, ModelRequestOptions::default(), event_tx)
+        self.stream_turn_with_google_options_typed(plan, GoogleTurnOptions::new(), event_tx)
             .await
     }
 
@@ -227,16 +409,45 @@ impl GoogleGeminiProvider {
         options: ModelRequestOptions,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, GoogleError> {
-        options.validate()?;
+        self.stream_turn_with_google_options_typed(
+            plan,
+            GoogleTurnOptions::from_model_options(options),
+            event_tx,
+        )
+        .await
+    }
+
+    /// Execute a streaming provider turn with [`GoogleTurnOptions`] (`ModelRequestOptions`,
+    /// per-turn `EffortPolicy`, `parent_effort`, `hide_thinking_summary`, and `cachedContent`)
+    /// returning the strongly typed [`GoogleError`].
+    pub async fn stream_turn_with_google_options_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        turn_options: GoogleTurnOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, GoogleError> {
+        turn_options.model_options.validate()?;
 
         let mut encode_opts = EncodeOptions::new()
             .with_replay_store(self.replay_store.as_ref())
-            .with_model_options(&options);
+            .with_model_options(&turn_options.model_options);
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
         if let Some(ref resolver) = self.image_resolver {
             encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(policy) = turn_options.effort_policy {
+            encode_opts = encode_opts.with_effort_policy(policy);
+        }
+        if let Some(parent) = turn_options.parent_effort {
+            encode_opts = encode_opts.with_parent_effort(parent);
+        }
+        if let Some(hide) = turn_options.hide_thinking_summary {
+            encode_opts = encode_opts.with_hide_thinking_summary(hide);
+        }
+        if let Some(ref cached) = turn_options.cached_content {
+            encode_opts = encode_opts.with_cached_content(cached.as_str());
         }
 
         let encoded =
@@ -296,12 +507,22 @@ impl GoogleGeminiProvider {
             Err(error) => return classify_broker_error(error, false),
         };
 
+        let now_unix_ms = self.clock.now_unix_ms();
         let status = response.status;
         if !(200..300).contains(&status) {
-            let classification =
-                classify_http_response(status, &response.headers, self.clock.now_unix_ms());
+            let headers = response.headers.clone();
+            let classification = classify_http_response(status, &headers, now_unix_ms);
             let body = ResponseBody::new(response);
             let error_body = body.read_error_body().await;
+            if let Some(snapshot) = parse_google_quota_error_body(
+                &error_body,
+                &headers,
+                self.config.account_affinity.clone(),
+                now_unix_ms,
+                status,
+            ) {
+                self.record_quota_snapshot(snapshot);
+            }
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&error_body);
             // `x-should-retry` can mark any status as retryable, but the same prompt is too long
             // again.
@@ -338,13 +559,22 @@ impl GoogleGeminiProvider {
             };
         }
 
+        if let Some(snapshot) = parse_google_rate_limit_headers(
+            &response.headers,
+            self.config.account_affinity.clone(),
+            now_unix_ms,
+            Some(status),
+        ) {
+            self.record_quota_snapshot(snapshot);
+        }
+
         let mut body = ResponseBody::new(response);
         let parse_ctx = ParseContext {
             turn_id,
             covered_entries: encoded.covered_entries.clone(),
             base_projection_digest: encoded.next_projection_digest.clone(),
             compatibility_key: encoded.compatibility_key.clone(),
-            now_unix_ms: self.clock.now_unix_ms(),
+            now_unix_ms,
         };
 
         let replay_store = Some(self.replay_store.as_ref());
@@ -355,7 +585,10 @@ impl GoogleGeminiProvider {
 
         let mut gate = EventGate::pre_delta_with_ack(event_tx, ack_tracker);
         let result = if is_sse {
-            let mut parser = GenerateContentStreamParser::default();
+            let mut parser = GenerateContentStreamParser::with_guards(
+                self.stream_guards,
+                self.stream_hooks.clone(),
+            );
             loop {
                 match body.next_chunk().await {
                     Ok(Some(chunk)) => {
@@ -407,6 +640,8 @@ impl GoogleGeminiProvider {
                 &parse_ctx,
                 &self.logical_call_ids,
                 replay_store,
+                self.stream_guards,
+                self.stream_hooks.clone(),
                 &mut gate,
             )
             .await
@@ -417,6 +652,16 @@ impl GoogleGeminiProvider {
         };
 
         classify_turn_completion(result, gate)
+    }
+
+    fn record_quota_snapshot(&self, snapshot: GoogleQuotaSnapshot) {
+        if let Some(ref observer) = self.quota_observer {
+            observer(&snapshot);
+        }
+        *self
+            .last_quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
     }
 }
 
@@ -475,7 +720,7 @@ pub(crate) fn is_retryable_google_error_code(code: Option<&str>) -> bool {
     )
 }
 
-fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
+pub(crate) fn parse_google_retry_delay(body_bytes: &[u8]) -> Option<Duration> {
     parse_google_retry_delay_value(&parse_error_json(body_bytes)?)
 }
 
@@ -538,6 +783,7 @@ impl Provider for GoogleGeminiProvider {
         envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
         self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
