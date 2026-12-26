@@ -1,12 +1,13 @@
 //! Streaming thinking-loop detection and markup healing hooks for `oms-provider-google`
 //! (RFC-0002 `CS-35`, `CS-37`).
 //!
-//! Wires [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] and
-//! [`oms_provider_support::stream_heal::StreamMarkupHealer`] directly into Gemini SSE and JSON
-//! response parsing so leaked reasoning tags (`<think>`, `<thinking>`, `<scratchpad>`,
+//! Optionally wires [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] and
+//! [`oms_provider_support::stream_heal::StreamMarkupHealer`] into Gemini SSE and JSON response
+//! parsing so leaked reasoning tags (`<think>`, `<thinking>`, `<scratchpad>`,
 //! ```` ```thinking ````), Harmony control tokens (`<|channel|>analysis<|message|>`, `<|end|>`,
 //! `<|start|>assistant`), and `DeepSeek` `DSML` markup are healed incrementally across arbitrary
-//! chunk boundaries while degenerate thinking loops are interrupted fail-closed.
+//! chunk boundaries while degenerate thinking loops are interrupted fail-closed. Both are off by
+//! default, because an answer may be about these markers.
 
 use std::{fmt, sync::Arc};
 
@@ -66,10 +67,10 @@ pub type HarmonyLeakHook = Arc<dyn Fn(&HarmonyLeakDetection) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GoogleStreamGuardsConfig {
     /// Optional [`StreamHealConfig`] for healing leaked thinking, Harmony, and `DSML` markup.
-    /// Defaults to `Some(StreamHealConfig::default())`.
+    /// `None` by default, which leaves visible text and tool arguments unchanged.
     pub stream_heal: Option<StreamHealConfig>,
     /// Optional [`ThinkingLoopConfig`] for detecting degenerate reasoning loops.
-    /// Defaults to `Some(ThinkingLoopConfig::default())`.
+    /// `None` by default.
     pub thinking_loop: Option<ThinkingLoopConfig>,
     /// When `true` (default), a detected thinking loop aborts the stream immediately with
     /// [`GoogleError::ThinkingLoopDetected`]. When `false`, hooks are notified without aborting.
@@ -90,12 +91,12 @@ impl Default for GoogleStreamGuardsConfig {
 }
 
 impl GoogleStreamGuardsConfig {
-    /// Production defaults: stream markup healing, thinking-loop interruption, and Harmony leak
-    /// detection enabled.
+    /// Default guards, which pass all model output through unchanged. Only the Harmony leak scan,
+    /// which notifies a registered hook, is on.
     pub const fn new() -> Self {
         Self {
-            stream_heal: Some(StreamHealConfig::new()),
-            thinking_loop: Some(ThinkingLoopConfig::new()),
+            stream_heal: None,
+            thinking_loop: None,
             abort_on_thinking_loop: true,
             detect_harmony_leaks: true,
         }

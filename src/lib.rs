@@ -25,11 +25,11 @@
 //! - **Bounded Pre-Delta Retry (`R9`, `R13`)**: Retries transient HTTP statuses
 //!   (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` honoring `Retry-After`) and benign empty
 //!   completions strictly before any observable assistant delta is emitted downstream.
-//! - **Streaming Markup Healing & Thinking-Loop Detection (`parse/guards.rs`)**: Wires
+//! - **Optional Streaming Markup Healing & Thinking-Loop Detection (`parse/guards.rs`)**: Wires
 //!   [`oms_provider_support::stream_heal::StreamMarkupHealer`] and
-//!   [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] directly into SSE/JSON parsing
-//!   to heal leaked `<think>`/Harmony/`DSML` tokens across arbitrary chunk boundaries and abort
-//!   runaway reasoning loops fail-closed.
+//!   [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] into SSE/JSON parsing to heal
+//!   leaked `<think>`/Harmony/`DSML` tokens across arbitrary chunk boundaries and abort runaway
+//!   reasoning loops fail-closed. Off by default, so model output arrives unchanged.
 //! - **Brokered Quota & Rate-Limit Snapshots (`quota.rs`)**: Exposes [`GoogleQuotaFetcher`] and
 //!   passive HTTP header / `429 QuotaFailure` capture for `oms usage` and `/usage`.
 //! - **Native Multimodal `ImageRef` Encoding**: Resolves and validates raster `ImageRef` blocks

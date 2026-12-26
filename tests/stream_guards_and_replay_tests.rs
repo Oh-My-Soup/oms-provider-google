@@ -19,8 +19,8 @@ use oms_contracts::{
     CapabilityEpoch, ContentBlock, ContentDigest, EffortPolicy, HttpBrokerRequest,
     HttpBrokerResponse, LeaseEpoch, MessageRole, ModelRequestOptions, MountMode, PolicyEpoch,
     ProviderAccountAffinity, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
-    RedirectPolicy, ReplayMode, RunId, SchedulingClass, SecretHandleId, ServiceTier, SessionId,
-    SpeculationClass, ThinkingEffort, ToolDescriptor, TurnId,
+    ProviderTurnResult, RedirectPolicy, ReplayMode, RunId, SchedulingClass, SecretHandleId,
+    ServiceTier, SessionId, SpeculationClass, ThinkingEffort, ToolDescriptor, TurnId,
 };
 use oms_provider_google::{
     AtomicEpochProvider, DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions, EpochSnapshot, FixedClock,
@@ -34,15 +34,14 @@ use oms_provider_google::{
     ParseContext, RetryPolicy, StreamHealEvent, ThinkingLoopEvent, clamp_gemini_thinking_budget,
     effective_cache_retention, effective_service_tier,
     encode_generate_content_request_with_options, encode_service_tier, google_thinking_spec,
-    map_effort_to_google_thinking_level, parse_generate_content_body,
-    parse_generate_content_body_with_guards, parse_generate_content_stream,
+    map_effort_to_google_thinking_level, parse_generate_content_body_with_guards,
     parse_generate_content_stream_with_guards, parse_google_duration_ms,
     parse_google_per_user_quota_json, parse_google_quota_error_body,
     parse_google_quota_summary_json, parse_google_rate_limit_headers, parse_iso8601_utc_unix_ms,
     resolve_google_thinking, resolve_google_thinking_effort, validate_cached_content_name,
 };
 use oms_provider_support::{
-    LogicalCallIdAllocator,
+    LogicalCallIdAllocator, ReplayPayloadStore,
     stream_heal::{HarmonyLeakDetection, StreamHealConfig},
     thinking_loop::{ThinkingLoopConfig, ThinkingLoopKind},
 };
@@ -220,6 +219,98 @@ async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEven
         events.push(event);
     }
     events
+}
+
+fn healing_guards() -> GoogleStreamGuardsConfig {
+    GoogleStreamGuardsConfig::new()
+        .with_stream_heal(Some(StreamHealConfig::new()))
+        .with_thinking_loop(Some(ThinkingLoopConfig::new()))
+}
+
+async fn parse_healed_stream(
+    sse: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, GoogleError> {
+    parse_generate_content_stream_with_guards(
+        sse,
+        ctx,
+        id_alloc,
+        replay_store,
+        healing_guards(),
+        GoogleStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+async fn parse_healed_body(
+    json: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<ProviderTurnResult, GoogleError> {
+    parse_generate_content_body_with_guards(
+        json,
+        ctx,
+        id_alloc,
+        replay_store,
+        healing_guards(),
+        GoogleStreamHooks::default(),
+        event_tx,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_about_control_markup_arrives_unchanged_by_default() {
+    let answer = "Harmony opens with <|start|>, prompts use <thinking> tags and DeepSeek writes <|DSML|invoke> tags.\nLast line.";
+    let call_args = json!({ "path": "notes.md", "content": answer });
+    let repeated_thought = "Let me reconsider the exact same step again. ".repeat(16);
+    let sse = format!(
+        "data: {}\n\n",
+        json!({
+            "responseId": "gem_verbatim",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": repeated_thought },
+                        { "text": answer },
+                        { "functionCall": { "id": "fc_verbatim", "name": "write_file", "args": call_args } }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+    );
+    let broker = Arc::new(ChunkedStreamBroker::new(vec![Ok(sse_stream_from_chunks(
+        vec![sse.into_bytes()],
+    ))]));
+    let provider = GoogleGeminiProvider::new(base_config("gemini-2.5-pro"), broker).unwrap();
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(user_plan("gemini-2.5-pro", "Explain"), tx)
+        .await
+        .unwrap();
+    let streamed_text: String = drain_events(rx)
+        .await
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(streamed_text, answer);
+    assert!(result.assistant_content.contains(&ContentBlock::Text {
+        text: answer.to_owned(),
+    }));
+    assert_eq!(result.tool_calls[0].arguments_json, call_args);
 }
 
 // ============================================================================
@@ -978,6 +1069,7 @@ async fn streamed_harmony_and_dsml_leaks_heal_across_split_chunks_while_preservi
     ))]));
     let provider = GoogleGeminiProvider::new(base_config("gemini-2.5-flash"), broker)
         .unwrap()
+        .with_stream_guards(healing_guards())
         .with_stream_hooks(
             GoogleStreamHooks::new()
                 .with_on_stream_healed(Arc::new(move |event| {
@@ -1075,7 +1167,7 @@ async fn leaked_think_tags_route_into_reasoning_deltas_and_fire_heal_hooks() {
     let id_alloc = LogicalCallIdAllocator::default();
     let (tx, rx) = mpsc::channel(32);
 
-    let result = parse_generate_content_stream(sse.as_bytes(), &ctx, &id_alloc, None, &tx)
+    let result = parse_healed_stream(sse.as_bytes(), &ctx, &id_alloc, None, &tx)
         .await
         .unwrap();
     drop(tx);
@@ -1145,7 +1237,7 @@ async fn dsml_argument_leaks_strip_cleanly_while_preserving_quoted_dsml_values()
         &ctx,
         &LogicalCallIdAllocator::default(),
         None,
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_stream_healed(Arc::new(move |event| {
             healed_writer.lock().unwrap().push(*event);
         })),
@@ -1208,6 +1300,7 @@ async fn exact_cycle_thinking_loop_aborts_sse_stream_without_retry_or_completed_
         broker.clone(),
     )
     .unwrap()
+    .with_stream_guards(healing_guards())
     .with_stream_hooks(
         GoogleStreamHooks::new().with_on_thinking_loop(Arc::new(move |event| {
             loop_writer.lock().unwrap().push(*event);
@@ -1299,7 +1392,9 @@ async fn semantic_near_duplicate_thinking_loop_triggers_guard_and_supports_obser
         &LogicalCallIdAllocator::default(),
         None,
         GoogleStreamGuardsConfig::new()
-            .with_thinking_loop(Some(ThinkingLoopConfig::new()))
+            .with_thinking_loop(Some(
+                ThinkingLoopConfig::new().with_semantic_heuristics(true),
+            ))
             .with_abort_on_thinking_loop(true),
         GoogleStreamHooks::default(),
         &tx_abort,
@@ -1325,7 +1420,9 @@ async fn semantic_near_duplicate_thinking_loop_triggers_guard_and_supports_obser
         None,
         GoogleStreamGuardsConfig::new()
             .with_stream_heal(Some(StreamHealConfig::new()))
-            .with_thinking_loop(Some(ThinkingLoopConfig::new()))
+            .with_thinking_loop(Some(
+                ThinkingLoopConfig::new().with_semantic_heuristics(true),
+            ))
             .with_abort_on_thinking_loop(false),
         GoogleStreamHooks::new().with_on_thinking_loop(Arc::new(move |event| {
             observed_writer.lock().unwrap().push(*event);
@@ -1385,7 +1482,7 @@ async fn stream_guards_preserve_verbatim_thought_signature_replay_roundtrip() {
 
     let provider = GoogleGeminiProvider::new(base_config("gemini-2.5-pro"), broker.clone())
         .unwrap()
-        .with_stream_guards(GoogleStreamGuardsConfig::new());
+        .with_stream_guards(healing_guards());
 
     let (tx1, _rx1) = mpsc::channel(32);
     let res1 = provider
@@ -1967,7 +2064,7 @@ async fn unterminated_think_tag_flushes_at_part_boundaries_so_subsequent_text_st
         })
     );
     let (tx, rx) = mpsc::channel(32);
-    let res = parse_generate_content_stream(
+    let res = parse_healed_stream(
         sse_second_text.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2014,7 +2111,7 @@ async fn unterminated_think_tag_flushes_at_part_boundaries_so_subsequent_text_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res = parse_generate_content_stream(
+    let res = parse_healed_stream(
         sse_after_call.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2035,7 +2132,7 @@ async fn unterminated_think_tag_flushes_at_part_boundaries_so_subsequent_text_st
         "data: {\"responseId\":\"gem_unterm_th\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible after thought.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res = parse_generate_content_stream(
+    let res = parse_healed_stream(
         sse_after_thought.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2078,7 +2175,7 @@ async fn unterminated_dsml_envelope_and_harmony_tool_body_reset_at_part_boundari
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_dsml = parse_generate_content_stream(
+    let res_dsml = parse_healed_stream(
         sse_dsml.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2112,7 +2209,7 @@ async fn unterminated_dsml_envelope_and_harmony_tool_body_reset_at_part_boundari
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_harmony = parse_generate_content_stream(
+    let res_harmony = parse_healed_stream(
         sse_harmony_tool.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2160,7 +2257,7 @@ async fn dangling_harmony_prefix_flushes_at_eof_and_part_boundary_for_both_strip
             &ctx,
             &LogicalCallIdAllocator::default(),
             None,
-            GoogleStreamGuardsConfig::default(),
+            healing_guards(),
             GoogleStreamHooks::new().with_on_stream_healed(Arc::new(move |event| {
                 healed_writer.lock().unwrap().push(*event);
             })),
@@ -2203,7 +2300,7 @@ async fn dangling_harmony_prefix_flushes_at_eof_and_part_boundary_for_both_strip
         })
     );
     let (tx, _rx) = mpsc::channel(16);
-    let res_boundary = parse_generate_content_stream(
+    let res_boundary = parse_healed_stream(
         sse_boundary.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2276,7 +2373,7 @@ async fn conflicting_thought_signature_flushes_buffered_healer_bytes_onto_origin
     );
     let replay_store = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res1 = parse_generate_content_stream(
+    let res1 = parse_healed_stream(
         sse_text_conflict.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2333,7 +2430,7 @@ async fn conflicting_thought_signature_flushes_buffered_healer_bytes_onto_origin
     );
     let replay_store_empty = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res2 = parse_generate_content_stream(
+    let res2 = parse_healed_stream(
         sse_empty_conflict.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2377,14 +2474,14 @@ async fn conflicting_thought_signature_flushes_buffered_healer_bytes_onto_origin
         ]
     );
 
-    // Case 3: Chunk 1 has "a <think>secret" with SIG_1 (parts.last() becomes Thought), then
+    // Case 3: Chunk 1 has "a <|channel|>analysis<|message|>secret" with SIG_1 (parts.last() becomes Thought), then
     // Chunk 2 arrives with visible "b" and SIG_2; SIG_2 must flush InThinkingTag first.
     let sse_think_sig_conflict = concat!(
-        "data: {\"responseId\":\"gem_sig_3\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_sig_3\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a <|channel|>analysis<|message|>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_sig_3\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res3 = parse_generate_content_stream(
+    let res3 = parse_healed_stream(
         sse_think_sig_conflict.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2533,7 +2630,7 @@ async fn harmony_leak_scanner_enforces_commonmark_three_space_fence_indent_limit
             &ctx,
             &LogicalCallIdAllocator::default(),
             None,
-            GoogleStreamGuardsConfig::default(),
+            healing_guards(),
             GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
                 leaks_writer.lock().unwrap().push(leak.clone());
             })),
@@ -2575,7 +2672,7 @@ async fn harmony_leak_scanner_enforces_commonmark_three_space_fence_indent_limit
         &ctx,
         &LogicalCallIdAllocator::default(),
         None,
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
             leaks_writer.lock().unwrap().push(leak.clone());
         })),
@@ -2594,7 +2691,7 @@ async fn harmony_leak_scanner_enforces_commonmark_three_space_fence_indent_limit
 
 fn replay_encoded_model_parts(
     config: &GoogleGeminiConfig,
-    result: &oms_contracts::ProviderTurnResult,
+    result: &ProviderTurnResult,
     replay_store: &InMemoryReplayPayloadStore,
 ) -> Vec<Value> {
     let mut followup_plan = user_plan(&config.model, "first");
@@ -2651,7 +2748,7 @@ async fn healed_thinking_never_coalesces_with_native_signed_thought_parts_in_eit
     );
     let store_native_first = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_native_first = parse_generate_content_stream(
+    let res_native_first = parse_healed_stream(
         sse_native_then_think.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2703,7 +2800,7 @@ async fn healed_thinking_never_coalesces_with_native_signed_thought_parts_in_eit
     );
     let store_harmony = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_harmony = parse_generate_content_stream(
+    let res_harmony = parse_healed_stream(
         sse_native_then_harmony.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2744,7 +2841,7 @@ async fn healed_thinking_never_coalesces_with_native_signed_thought_parts_in_eit
     );
     let store_healed_first = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_healed_first = parse_generate_content_stream(
+    let res_healed_first = parse_healed_stream(
         sse_healed_then_signed_native.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2786,7 +2883,7 @@ async fn healed_thinking_never_coalesces_with_native_signed_thought_parts_in_eit
     );
     let store_split = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_split = parse_generate_content_stream(
+    let res_split = parse_healed_stream(
         sse_unterminated_healed_then_split_native.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2856,7 +2953,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
         );
         let store = InMemoryReplayPayloadStore::new();
         let (tx, _rx) = mpsc::channel(32);
-        let res = parse_generate_content_stream(
+        let res = parse_healed_stream(
             sse.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -2907,7 +3004,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     );
     let store_signed_second = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_signed_second = parse_generate_content_stream(
+    let res_signed_second = parse_healed_stream(
         sse_unsigned_then_signed_buf.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2944,7 +3041,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     );
     let store_harmony_sig = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_harmony_sig = parse_generate_content_stream(
+    let res_harmony_sig = parse_healed_stream(
         sse_unsigned_then_harmony_sig.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2969,7 +3066,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     );
     let store_cross_unsigned = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_cross_unsigned = parse_generate_content_stream(
+    let res_cross_unsigned = parse_healed_stream(
         sse_cross_chunk_unsigned.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -2994,7 +3091,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     );
     let store_cross_signed = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_cross_signed = parse_generate_content_stream(
+    let res_cross_signed = parse_healed_stream(
         sse_cross_chunk_signed.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3020,7 +3117,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     );
     let store_cross_empty = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_cross_empty = parse_generate_content_stream(
+    let res_cross_empty = parse_healed_stream(
         sse_cross_chunk_empty_sig.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3246,7 +3343,7 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
     };
 
     let guard_modes = [
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamGuardsConfig::new().with_stream_heal(None),
     ];
 
@@ -3472,7 +3569,7 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
         &ctx,
         &LogicalCallIdAllocator::default(),
         None,
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
             thought_fence_writer.lock().unwrap().push(leak.clone());
         })),
@@ -3494,7 +3591,7 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
         &ctx,
         &LogicalCallIdAllocator::default(),
         None,
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
             thought_spurious_writer.lock().unwrap().push(leak.clone());
         })),
@@ -3517,7 +3614,7 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
         &ctx,
         &LogicalCallIdAllocator::default(),
         None,
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
             thought_coalesced_writer.lock().unwrap().push(leak.clone());
         })),
@@ -3547,7 +3644,7 @@ async fn rolling_harmony_scanner_resets_at_text_and_thought_part_boundaries_even
             &ctx,
             &LogicalCallIdAllocator::default(),
             None,
-            GoogleStreamGuardsConfig::default(),
+            healing_guards(),
             GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
                 cross_writer.lock().unwrap().push(leak.clone());
             })),
@@ -3618,7 +3715,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
             })
         );
         let (tx, mut rx) = mpsc::channel(32);
-        let res = parse_generate_content_stream(
+        let res = parse_healed_stream(
             sse_adjacent.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -3675,7 +3772,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_call = parse_generate_content_stream(
+    let res_call = parse_healed_stream(
         sse_across_call.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3710,7 +3807,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_thought = parse_generate_content_stream(
+    let res_thought = parse_healed_stream(
         sse_across_thought.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3753,7 +3850,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         ),
     ] {
         let (tx, _rx) = mpsc::channel(32);
-        let res_sig = parse_generate_content_stream(
+        let res_sig = parse_healed_stream(
             sse_sig_boundary.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -3795,7 +3892,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_inline = parse_generate_content_stream(
+    let res_inline = parse_healed_stream(
         sse_unclosed_inline.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3839,7 +3936,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_no_nl = parse_generate_content_stream(
+    let res_no_nl = parse_healed_stream(
         sse_no_newline.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3883,7 +3980,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_bs_fenced = parse_generate_content_stream(
+    let res_bs_fenced = parse_healed_stream(
         sse_trailing_backslash_fenced.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -3925,7 +4022,7 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         })
     );
     let (tx, _rx) = mpsc::channel(32);
-    let res_bs_inline = parse_generate_content_stream(
+    let res_bs_inline = parse_healed_stream(
         sse_trailing_backslash_inline.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4104,7 +4201,7 @@ async fn deferred_thought_signature_waits_through_open_thinking_and_non_prose_he
 
         let split_store = InMemoryReplayPayloadStore::new();
         let (tx_split, _rx_split) = mpsc::channel(32);
-        let split_res = parse_generate_content_stream(
+        let split_res = parse_healed_stream(
             split_sse.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -4116,7 +4213,7 @@ async fn deferred_thought_signature_waits_through_open_thinking_and_non_prose_he
 
         let unsplit_store = InMemoryReplayPayloadStore::new();
         let (tx_unsplit, _rx_unsplit) = mpsc::channel(32);
-        let unsplit_res = parse_generate_content_stream(
+        let unsplit_res = parse_healed_stream(
             unsplit_sse.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -4156,7 +4253,7 @@ async fn deferred_thought_signature_waits_through_open_thinking_and_non_prose_he
     );
     let empty_carrier_store = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_empty_in_think = parse_generate_content_stream(
+    let res_empty_in_think = parse_healed_stream(
         sse_empty_carrier_in_think.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4190,7 +4287,7 @@ async fn deferred_thought_signature_waits_through_open_thinking_and_non_prose_he
     );
     let conflict_store = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_conflict = parse_generate_content_stream(
+    let res_conflict = parse_healed_stream(
         sse_conflict_while_deferred.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4231,15 +4328,15 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
         now_unix_ms: 1_767_225_600_000,
     };
 
-    // 1. Signed visible text opening `<think>` followed by an unsigned continuation chunk must NOT
+    // 1. Signed visible text opening a Harmony analysis message followed by an unsigned continuation chunk must NOT
     //    flush/reset `StreamMarkupHealer` or leak reasoning into `TextDelta` / `ContentBlock::Text`.
     let sse_split_think_open = concat!(
-        "data: {\"responseId\":\"gem_cont_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <think>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_cont_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PRIVATE THOUGHT</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        "data: {\"responseId\":\"gem_cont_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <|channel|>analysis<|message|>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PRIVATE THOUGHT<|end|>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_think = InMemoryReplayPayloadStore::new();
     let (tx, rx) = mpsc::channel(32);
-    let res_think = parse_generate_content_stream(
+    let res_think = parse_healed_stream(
         sse_split_think_open.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4282,14 +4379,14 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
         ]
     );
 
-    // 2. Signed visible text ending on split `<th` prefix followed by unsigned `ink>PRIVATE</think>Answer`.
+    // 2. Signed visible text ending on split `<|ch` prefix followed by the unsigned rest of a Harmony analysis message.
     let sse_split_think_prefix = concat!(
-        "data: {\"responseId\":\"gem_cont_prefix\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <th\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_cont_prefix\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ink>PRIVATE</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        "data: {\"responseId\":\"gem_cont_prefix\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <|ch\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_prefix\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"annel|>analysis<|message|>PRIVATE<|end|>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_prefix = InMemoryReplayPayloadStore::new();
     let (tx, rx) = mpsc::channel(32);
-    let res_prefix = parse_generate_content_stream(
+    let res_prefix = parse_healed_stream(
         sse_split_think_prefix.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4338,7 +4435,7 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     );
     let store_harmony = InMemoryReplayPayloadStore::new();
     let (tx, rx) = mpsc::channel(32);
-    let res_harmony = parse_generate_content_stream(
+    let res_harmony = parse_healed_stream(
         sse_split_harmony_tool.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4378,7 +4475,7 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     );
     let store_dsml = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_dsml = parse_generate_content_stream(
+    let res_dsml = parse_healed_stream(
         sse_split_dsml.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4417,7 +4514,7 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
         &ctx,
         &LogicalCallIdAllocator::default(),
         Some(&store_fence),
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_harmony_leak(Arc::new(move |leak| {
             fence_leaks_writer.lock().unwrap().push(leak.clone());
         })),
@@ -4450,7 +4547,7 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     );
     let store_inline = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_inline = parse_generate_content_stream(
+    let res_inline = parse_healed_stream(
         sse_split_inline.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4477,11 +4574,11 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
     //    and must coalesce cleanly with a subsequent `SIG_2` continuation.
     let sse_unsigned_buf_eof = concat!(
         "data: {\"responseId\":\"gem_cont_buf_eof\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Signed\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_cont_buf_eof\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<t\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        "data: {\"responseId\":\"gem_cont_buf_eof\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_buf_eof = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_buf_eof = parse_generate_content_stream(
+    let res_buf_eof = parse_healed_stream(
         sse_unsigned_buf_eof.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4494,18 +4591,18 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
         replay_encoded_model_parts(&config, &res_buf_eof, &store_buf_eof),
         vec![
             json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "<t" }),
+            json!({ "text": "<|" }),
         ]
     );
 
     let sse_unsigned_buf_then_sig2 = concat!(
         "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Signed\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_cont_buf_sig2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"est\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_buf_sig2 = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_buf_sig2 = parse_generate_content_stream(
+    let res_buf_sig2 = parse_healed_stream(
         sse_unsigned_buf_then_sig2.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4518,18 +4615,20 @@ async fn unsigned_continuation_after_signed_text_preserves_healer_state_and_sign
         replay_encoded_model_parts(&config, &res_buf_sig2, &store_buf_sig2),
         vec![
             json!({ "text": "Signed", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "<test", "thoughtSignature": "SIG_2" }),
+            json!({ "text": "<|est", "thoughtSignature": "SIG_2" }),
         ]
     );
 
-    // 8. End-to-end through `GoogleGeminiProvider::stream_turn` with default guards.
+    // 8. End-to-end through `GoogleGeminiProvider::stream_turn`.
     let broker = Arc::new(ChunkedStreamBroker::new(vec![Ok(sse_stream_from_chunks(
         vec![
-            b"data: {\"responseId\":\"gem_provider_cont\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <think>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n".to_vec(),
-            b"data: {\"responseId\":\"gem_provider_cont\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PRIVATE THOUGHT</think>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec(),
+            b"data: {\"responseId\":\"gem_provider_cont\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <|channel|>analysis<|message|>\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n".to_vec(),
+            b"data: {\"responseId\":\"gem_provider_cont\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PRIVATE THOUGHT<|end|>Answer\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_vec(),
         ],
     ))]));
-    let provider = GoogleGeminiProvider::new(config, broker).unwrap();
+    let provider = GoogleGeminiProvider::new(config, broker)
+        .unwrap()
+        .with_stream_guards(healing_guards());
     let (tx, rx) = mpsc::channel(32);
     let provider_res = provider
         .stream_turn_typed(user_plan("gemini-2.5-pro", "hello"), tx)
@@ -4602,7 +4701,7 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
             "usageMetadata": { "promptTokenCount": 40, "candidatesTokenCount": 3, "totalTokenCount": 43 }
         });
         let (tx, rx) = mpsc::channel(32);
-        let res = parse_generate_content_body(
+        let res = parse_healed_body(
             &serde_json::to_vec(&body).unwrap(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -4645,7 +4744,7 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
         &ctx,
         &LogicalCallIdAllocator::default(),
         None,
-        GoogleStreamGuardsConfig::default(),
+        healing_guards(),
         GoogleStreamHooks::new().with_on_thinking_loop(Arc::new(move |event| {
             loop_hits_writer.lock().unwrap().push(*event);
         })),
@@ -4693,7 +4792,7 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
         }
     ]);
     let (tx, rx) = mpsc::channel(32);
-    let res_arr = parse_generate_content_body(
+    let res_arr = parse_healed_body(
         &serde_json::to_vec(&multi_chunk_safety_array).unwrap(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4731,7 +4830,7 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
         }]
     });
     let (tx, rx) = mpsc::channel(32);
-    let res_pf = parse_generate_content_body(
+    let res_pf = parse_healed_body(
         &serde_json::to_vec(&prompt_block_with_parts).unwrap(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4771,7 +4870,7 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
         })
     );
     let (tx, rx) = mpsc::channel(32);
-    let res_sse_single = parse_generate_content_stream(
+    let res_sse_single = parse_healed_stream(
         sse_single_safety.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -4824,7 +4923,7 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
             frame2
         );
         let (tx, rx) = mpsc::channel(32);
-        let res = parse_generate_content_stream(
+        let res = parse_healed_stream(
             sse.as_bytes(),
             &ctx,
             &LogicalCallIdAllocator::default(),
@@ -4933,7 +5032,9 @@ async fn safety_refusal_and_prompt_block_isolation_precedes_guard_flush_and_loop
         ),
         redirect_count: 0,
     })]));
-    let provider = GoogleGeminiProvider::new(config, provider_broker).unwrap();
+    let provider = GoogleGeminiProvider::new(config, provider_broker)
+        .unwrap()
+        .with_stream_guards(healing_guards());
     let (tx, rx) = mpsc::channel(32);
     let provider_res = provider
         .stream_turn_typed(user_plan("gemini-2.5-pro", "test"), tx)
@@ -4960,17 +5061,17 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         now_unix_ms: 1_767_225_600_000,
     };
 
-    // 1. Signed chunk ending inside `<think>` -> unsigned chunk closing `</think>After ` ->
+    // 1. Signed chunk ending inside a Harmony analysis message -> unsigned chunk closing `<|end|>After ` ->
     //    signed chunk `"end"` (`SIG_2`) must stay in one `Text("After end")` block without a false
     //    signature conflict while replaying unsigned `"After "` and signed `"end"` verbatim.
     let sse_think_to_sig2 = concat!(
-        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"</think>After \"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <|channel|>analysis<|message|>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|end|>After \"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_stale_think\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"end\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_think = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_think = parse_generate_content_stream(
+    let res_think = parse_healed_stream(
         sse_think_to_sig2.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5003,15 +5104,15 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         ]
     );
 
-    // 2. Closing `</think>` followed immediately by buffered lookahead `"<t"`, then signed `"est"` (`SIG_2`).
+    // 2. Closing `<|end|>` followed immediately by buffered lookahead `"<|"`, then signed `"est"` (`SIG_2`).
     let sse_think_to_buffered_sig2 = concat!(
-        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"</think><t\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <|channel|>analysis<|message|>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<|end|><|\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_stale_buf\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"est\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_buf = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_buf = parse_generate_content_stream(
+    let res_buf = parse_healed_stream(
         sse_think_to_buffered_sig2.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5031,7 +5132,7 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
                 signature: None,
             },
             ContentBlock::Text {
-                text: "<test".to_owned(),
+                text: "<|est".to_owned(),
             },
         ]
     );
@@ -5039,7 +5140,7 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         replay_encoded_model_parts(&config, &res_buf, &store_buf),
         vec![
             json!({ "text": "Before ", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "<test", "thoughtSignature": "SIG_2" }),
+            json!({ "text": "<|est", "thoughtSignature": "SIG_2" }),
         ]
     );
 
@@ -5051,7 +5152,7 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
     );
     let store_harmony = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_harmony = parse_generate_content_stream(
+    let res_harmony = parse_healed_stream(
         sse_harmony_to_sig2.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5084,56 +5185,16 @@ async fn healed_thinking_to_unsigned_text_clears_stale_signature_for_subsequent_
         ]
     );
 
-    // 4. Fenced ```thinking -> unsigned text -> `SIG_2` continuation.
-    let sse_fenced_to_sig2 = concat!(
-        "data: {\"responseId\":\"gem_stale_fenced\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before\\n```thinking\\nsecret\\n\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_stale_fenced\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"```\\nAfter \"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_stale_fenced\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"end\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
-    );
-    let store_fenced = InMemoryReplayPayloadStore::new();
-    let (tx, _rx) = mpsc::channel(32);
-    let res_fenced = parse_generate_content_stream(
-        sse_fenced_to_sig2.as_bytes(),
-        &ctx,
-        &LogicalCallIdAllocator::default(),
-        Some(&store_fenced),
-        &tx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        res_fenced.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "Before\n".to_owned(),
-            },
-            ContentBlock::Reasoning {
-                text: "secret\n".to_owned(),
-                signature: None,
-            },
-            ContentBlock::Text {
-                text: "\nAfter end".to_owned(),
-            },
-        ]
-    );
-    assert_eq!(
-        replay_encoded_model_parts(&config, &res_fenced, &store_fenced),
-        vec![
-            json!({ "text": "Before\n", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "\nAfter " }),
-            json!({ "text": "end", "thoughtSignature": "SIG_2" }),
-        ]
-    );
-
-    // 5. Negative control: when `<think>` was NOT closed before `SIG_2` arrives, `SIG_2` still
-    //    conflicts with `SIG_1` and flushes `<think>` so `"Other"` stays visible under `SIG_2`.
+    // 4. Negative control: when the analysis message was NOT closed before `SIG_2` arrives,
+    //    `SIG_2` still conflicts with `SIG_1` and flushes the message so `"Other"` stays visible
+    //    under `SIG_2`.
     let sse_unclosed_conflict = concat!(
-        "data: {\"responseId\":\"gem_stale_unclosed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <think>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_stale_unclosed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Before <|channel|>analysis<|message|>secret\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_stale_unclosed\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Other\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_unclosed = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_unclosed = parse_generate_content_stream(
+    let res_unclosed = parse_healed_stream(
         sse_unclosed_conflict.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5188,7 +5249,7 @@ async fn redacted_segmented_text_preserves_call_signature_index_and_unsigned_loo
     );
     let store_redact = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_redact = parse_generate_content_stream(
+    let res_redact = parse_healed_stream(
         sse_segmented_with_call.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5222,14 +5283,14 @@ async fn redacted_segmented_text_preserves_call_signature_index_and_unsigned_loo
     );
 
     // 2. Signed chunk ending in healer lookahead (`"Intro <"`) followed by an unsigned continuation
-    //    byte (`"t"`) still buffered at EOF must flush `"<t"` as unsigned without polluting `SIG_1`.
+    //    byte (`"|"`) still buffered at EOF must flush `"<|"` as unsigned without polluting `SIG_1`.
     let sse_signed_lookahead_then_unsigned = concat!(
         "data: {\"responseId\":\"gem_lookahead_iso\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Intro <\",\"thoughtSignature\":\"SIG_1\"}]}}]}\n\n",
-        "data: {\"responseId\":\"gem_lookahead_iso\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"t\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        "data: {\"responseId\":\"gem_lookahead_iso\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"|\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_lookahead = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_lookahead = parse_generate_content_stream(
+    let res_lookahead = parse_healed_stream(
         sse_signed_lookahead_then_unsigned.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5241,14 +5302,14 @@ async fn redacted_segmented_text_preserves_call_signature_index_and_unsigned_loo
     assert_eq!(
         res_lookahead.assistant_content,
         vec![ContentBlock::Text {
-            text: "Intro <t".to_owned(),
+            text: "Intro <|".to_owned(),
         }]
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_lookahead, &store_lookahead),
         vec![
             json!({ "text": "Intro ", "thoughtSignature": "SIG_1" }),
-            json!({ "text": "<t" }),
+            json!({ "text": "<|" }),
         ]
     );
 }
@@ -5267,12 +5328,12 @@ async fn empty_signed_carriers_during_visible_holdback_preserve_exact_signature_
     // 1. Gemini 3 trailing empty signed carrier after unsigned visible holdback keeps the
     //    holdback unsigned and replays the empty carrier verbatim after it.
     let sse_trailing = concat!(
-        "data: {\"responseId\":\"gem_hold_trail\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible <thi\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_hold_trail\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible <|sta\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_hold_trail\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_HOLD_TRAIL\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_trailing = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_trailing = parse_generate_content_stream(
+    let res_trailing = parse_healed_stream(
         sse_trailing.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5284,27 +5345,27 @@ async fn empty_signed_carriers_during_visible_holdback_preserve_exact_signature_
     assert_eq!(
         res_trailing.assistant_content,
         vec![ContentBlock::Text {
-            text: "Visible <thi".to_owned(),
+            text: "Visible <|sta".to_owned(),
         }]
     );
     assert_eq!(
         replay_encoded_model_parts(&config, &res_trailing, &store_trailing),
         vec![
-            json!({ "text": "Visible <thi" }),
+            json!({ "text": "Visible <|sta" }),
             json!({ "text": "", "thoughtSignature": "SIG_HOLD_TRAIL" }),
         ]
     );
 
     // 2. Mid-stream empty signed carrier followed by an unsigned continuation releasing holdback
-    //    never staples `SIG_MID` onto the unsigned `"<thix"` text.
+    //    never staples `SIG_MID` onto the unsigned `"<|stax"` text.
     let sse_mid = concat!(
-        "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible <thi\"}]}}]}\n\n",
+        "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Visible <|sta\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_MID\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_hold_mid\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"STOP\"}]}\n\n"
     );
     let store_mid = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_mid = parse_generate_content_stream(
+    let res_mid = parse_healed_stream(
         sse_mid.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
@@ -5316,7 +5377,7 @@ async fn empty_signed_carriers_during_visible_holdback_preserve_exact_signature_
     assert_eq!(
         res_mid.assistant_content,
         vec![ContentBlock::Text {
-            text: "Visible <thix".to_owned(),
+            text: "Visible <|stax".to_owned(),
         }]
     );
     assert_eq!(
@@ -5324,7 +5385,7 @@ async fn empty_signed_carriers_during_visible_holdback_preserve_exact_signature_
         vec![
             json!({ "text": "Visible " }),
             json!({ "text": "", "thoughtSignature": "SIG_MID" }),
-            json!({ "text": "<thix" }),
+            json!({ "text": "<|stax" }),
         ]
     );
 
@@ -5337,7 +5398,7 @@ async fn empty_signed_carriers_during_visible_holdback_preserve_exact_signature_
     );
     let store_same_sig = InMemoryReplayPayloadStore::new();
     let (tx, _rx) = mpsc::channel(32);
-    let res_same_sig = parse_generate_content_stream(
+    let res_same_sig = parse_healed_stream(
         sse_same_sig.as_bytes(),
         &ctx,
         &LogicalCallIdAllocator::default(),
