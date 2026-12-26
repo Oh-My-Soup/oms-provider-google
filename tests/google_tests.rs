@@ -758,6 +758,40 @@ async fn test_3_safety_recitation_prompt_block_isolation_and_usage_accounting() 
     )));
 }
 
+#[tokio::test]
+async fn escalation_and_pup_limited_replies_are_isolated() {
+    for reason in ["ESCALATION", "PUP_LIMITED_DISABLED"] {
+        let body = sse_body(&[json!({
+            "responseId": "gem_filtered",
+            "candidates": [{
+                "content": { "parts": [
+                    { "text": "must not escape" },
+                    { "functionCall": { "name": "read_file", "args": { "path": "x" } } }
+                ] },
+                "finishReason": reason
+            }]
+        })]);
+        let (result, events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]).await;
+        let reply = result.unwrap();
+        assert_eq!(reply.finish_reason, ProviderFinishReason::ContentFilter);
+        assert_eq!(reply.assistant_content, Vec::new());
+        assert_eq!(reply.tool_calls, Vec::new());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::RefusalDiagnostic {
+                provider_code: Some(code),
+                ..
+            } if code == reason
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+        );
+    }
+}
+
 // ============================================================================
 // TEST 4: Brokered `x-goog-api-key` + OAuth Mode + `RedirectPolicy::DenyAll`
 //         + `oms-module.toml` Manifest Validation
@@ -1849,8 +1883,15 @@ async fn a_stream_without_a_finish_reason_is_an_error() {
     let body = signed_tool_reply(1).replace("\"finishReason\":\"STOP\"", "\"index\":0");
     let (result, events) =
         run_chunks(200, Some("text/event-stream"), vec![Ok(body.into_bytes())]).await;
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("ended before `finishReason`"), "{error}");
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GoogleError::IncompleteStream(message)
+                if message.contains("ended before `finishReason`")
+        ),
+        "{error}"
+    );
     assert!(!events.iter().any(|event| matches!(
         event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
@@ -1964,9 +2005,9 @@ async fn malicious_model_ids_cannot_inject_rpc_actions_paths_queries_or_fragment
             encode_generate_content_request_with_options(&config, &plan, &EncodeOptions::new())
                 .unwrap_or_else(|err| panic!("valid model `{model}` must encode: {err}"));
         assert!(
-            encoded.endpoint_url.ends_with(expected_suffix),
+            encoded.endpoint_url().ends_with(expected_suffix),
             "unexpected endpoint URL for `{model}`: {}",
-            encoded.endpoint_url
+            encoded.endpoint_url()
         );
     }
 
@@ -2022,22 +2063,10 @@ async fn malicious_model_ids_cannot_inject_rpc_actions_paths_queries_or_fragment
         );
         assert!(
             matches!(
-                config.try_endpoint_url_for_model(bad_model),
+                config.endpoint_url_for_model(bad_model),
                 Err(GoogleError::InvalidConfig(_))
             ),
-            "try_endpoint_url_for_model `{bad_model:?}` MUST fail"
-        );
-        assert!(
-            matches!(
-                resolve_google_endpoint(&config, Some(bad_model)),
-                Err(GoogleError::InvalidConfig(_))
-            ),
-            "resolve_google_endpoint `{bad_model:?}` MUST fail"
-        );
-        assert_eq!(
-            config.endpoint_url_for_model(bad_model),
-            "",
-            "legacy endpoint_url_for_model `{bad_model:?}` MUST fail closed to empty string"
+            "endpoint_url_for_model `{bad_model:?}` MUST return an error"
         );
 
         // 1. Config-level validation rejects the malicious model.
@@ -2093,18 +2122,15 @@ async fn malicious_model_ids_cannot_inject_rpc_actions_paths_queries_or_fragment
         "broker MUST NOT receive any request when model validation fails"
     );
 
-    // Defense-in-depth: build_http_request rejects a tampered endpoint_url as well.
-    let mut tampered = encode_generate_content_request_with_options(
+    // Encoded endpoints are read-only outside the crate and transport uses that validated URL.
+    let encoded = encode_generate_content_request_with_options(
         &config,
         &base_plan(1, base_messages, Vec::new()),
         &EncodeOptions::new(),
     )
     .unwrap();
-    tampered.endpoint_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:batchGenerateContent#".to_owned();
-    assert!(matches!(
-        provider.build_http_request(&tampered),
-        Err(GoogleError::InvalidConfig(_))
-    ));
+    let request = provider.build_http_request(&encoded).unwrap();
+    assert_eq!(request.url, encoded.endpoint_url());
 }
 
 #[test]
@@ -2155,7 +2181,7 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
                 .unwrap_or_else(|err| {
                     panic!("valid api_base_url `{valid_url}` must encode: {err}")
                 });
-        assert_eq!(encoded.endpoint_url, expected_endpoint);
+        assert_eq!(encoded.endpoint_url(), expected_endpoint);
     }
 
     let overlong_url = format!(
@@ -2213,6 +2239,18 @@ fn base_url_validation_rejects_credential_query_params_userinfo_fragments_and_tr
         ),
         (
             "https://generativelanguage.googleapis.com/v1beta?alt=sse",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=json",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?foo=bar",
+            None,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&foo=bar",
             None,
         ),
         (
@@ -2632,8 +2670,8 @@ async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
         "thoughtSignature": "sig_call"
     });
 
-    // Positive controls: STOP, MAX_TOKENS, CONTINUATION, and a missing finishReason
-    // allow host tool calls to be proposed and executed.
+    // Positive controls: STOP, MAX_TOKENS, and CONTINUATION allow host tool calls to be
+    // proposed and executed.
     for reason in ["STOP", "MAX_TOKENS", "CONTINUATION"] {
         let body = sse_body(&[json!({
             "responseId": "gem_allowed",
@@ -2654,7 +2692,7 @@ async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
         assert!(has_proposed_tool(&events), "{reason}");
     }
 
-    // Missing finishReason in both non-streaming JSON and `[DONE]`-terminated SSE allows tool calls.
+    // Missing finishReason is incomplete: JSON and `[DONE]`-terminated SSE suppress tool calls.
     let missing_reason_json = json!({
         "responseId": "gem_missing_json",
         "candidates": [{
@@ -2667,10 +2705,13 @@ async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
         vec![Ok(missing_reason_json.to_string().into_bytes())],
     )
     .await;
-    let json_reply = json_res.unwrap();
-    assert_eq!(json_reply.finish_reason, ProviderFinishReason::ToolCalls);
-    assert_eq!(json_reply.tool_calls.len(), 1);
-    assert!(has_proposed_tool(&json_events));
+    assert!(matches!(json_res, Err(GoogleError::MalformedResponse(_))));
+    assert!(!has_proposed_tool(&json_events));
+    assert!(
+        !json_events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Completed(_)))
+    );
 
     let missing_reason_sse = format!("data: {missing_reason_json}\n\ndata: [DONE]\n\n");
     let (sse_res, sse_events) = run_chunks(
@@ -2679,10 +2720,13 @@ async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
         vec![Ok(missing_reason_sse.into_bytes())],
     )
     .await;
-    let sse_reply = sse_res.unwrap();
-    assert_eq!(sse_reply.finish_reason, ProviderFinishReason::ToolCalls);
-    assert_eq!(sse_reply.tool_calls.len(), 1);
-    assert!(has_proposed_tool(&sse_events));
+    assert!(matches!(sse_res, Err(GoogleError::IncompleteStream(_))));
+    assert!(!has_proposed_tool(&sse_events));
+    assert!(
+        !sse_events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Completed(_)))
+    );
 
     // Broken-off replies suppress all tool calls and replay attachments while keeping arrived
     // text and unsigned reasoning and reporting ProviderFinishReason::Error.
@@ -2745,6 +2789,16 @@ async fn broken_off_finish_reasons_suppress_tool_calls_and_report_error() {
         );
         assert!(!has_proposed_tool(&events), "sse {reason}");
         assert!(!has_replay_attachment(&events), "sse {reason}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::RefusalDiagnostic {
+                    provider_code: Some(code),
+                    ..
+                } if code == reason
+            )),
+            "sse {reason} must carry the finish reason diagnostic"
+        );
         assert!(
             events
                 .iter()

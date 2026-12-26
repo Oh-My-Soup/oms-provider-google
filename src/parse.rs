@@ -22,12 +22,9 @@ use tokio::sync::mpsc;
 pub(crate) use self::stream::{GenerateContentStreamParser, StreamFinishError};
 use self::{
     finalize::finalize_turn,
-    finish::{is_safety_or_refusal_finish_reason, parse_usage_metadata},
+    finish::{GeminiFinishReason, parse_usage_metadata},
     guards::{HealedEmitOrder, StreamGuardState},
-    pieces::{
-        ExplicitIdField, PartState, TextPiece, ThoughtOrigin, join_pieces, pieces_to_segments,
-        push_text_piece,
-    },
+    pieces::{ExplicitIdField, PartState, ThoughtOrigin, push_text_segment},
 };
 pub use self::{
     guards::{
@@ -57,24 +54,8 @@ pub struct ParseContext {
     pub now_unix_ms: u64,
 }
 
-/// Tracks whether the next emitted text part may coalesce into the preceding `PartState::Text`
-/// or must start a distinct part after a part boundary (`part_idx > 0`) or conflicting
-/// `thoughtSignature`, even if leading bytes are held back by `StreamMarkupHealer`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum TextCoalesceState {
-    #[default]
-    AllowCoalesce,
-    StartNewPart,
-}
-
-impl TextCoalesceState {
-    const fn allows_coalesce(self) -> bool {
-        matches!(self, Self::AllowCoalesce)
-    }
-}
-
 /// Tracks whether held-back bytes in `StreamMarkupHealer` belong strictly to the last emitted
-/// signed `TextPiece` (so flushing them extends that wire piece verbatim) or are detached from it.
+/// signed segment (so flushing extends that segment verbatim) or are detached from it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum HealerTailOwnership {
     #[default]
@@ -92,7 +73,7 @@ impl HealerTailOwnership {
 pub(super) struct StreamAccumulator {
     pub(super) acknowledged: bool,
     pub(super) response_id: Option<String>,
-    pub(super) finish_reason: Option<String>,
+    pub(super) finish_reason: Option<GeminiFinishReason>,
     pub(super) prompt_block_reason: Option<String>,
     pub(super) prompt_block_message: Option<String>,
     pub(super) usage: Option<TokenUsage>,
@@ -107,7 +88,6 @@ pub(super) struct StreamAccumulator {
     trailing_empty_text_signatures: VecDeque<String>,
     active_text_signature: Option<String>,
     healer_tail_ownership: HealerTailOwnership,
-    text_coalesce_state: TextCoalesceState,
 }
 
 impl StreamAccumulator {
@@ -129,8 +109,8 @@ impl StreamAccumulator {
         self.prompt_block_reason.is_some()
             || self
                 .finish_reason
-                .as_deref()
-                .is_some_and(is_safety_or_refusal_finish_reason)
+                .as_ref()
+                .is_some_and(GeminiFinishReason::is_isolated)
     }
 }
 
@@ -237,54 +217,24 @@ pub(crate) async fn parse_generate_content_body_with_gate(
         ));
     }
 
-    if is_isolated_json_chunks(chunks) {
-        let mut acc = StreamAccumulator::with_guards(
-            GoogleStreamGuardsConfig::disabled(),
-            GoogleStreamHooks::default(),
-        );
-        for chunk in chunks {
-            ingest_chunk_metadata(&mut acc, chunk)?;
-        }
-        if acc.is_isolated_response() {
-            return finalize_turn(acc, ctx, replay_store, gate).await;
-        }
-    }
-
     let mut acc = StreamAccumulator::with_guards(guards, hooks);
     for chunk in chunks {
-        ingest_chunk(&mut acc, chunk, ctx, id_alloc, gate).await?;
+        ingest_chunk_metadata(&mut acc, chunk)?;
+    }
+    if acc.is_isolated_response() {
+        return finalize_turn(acc, ctx, replay_store, gate).await;
+    }
+    if !acc.has_end_marker() {
+        return Err(GoogleError::MalformedResponse(
+            "Google Gemini JSON reply omitted the required `finishReason`".to_owned(),
+        ));
+    }
+    for chunk in chunks {
+        ingest_chunk_content(&mut acc, chunk, ctx, id_alloc, gate).await?;
     }
 
     finish_stream_guards(&mut acc, ctx, gate).await?;
     finalize_turn(acc, ctx, replay_store, gate).await
-}
-
-fn is_isolated_json_chunks(chunks: &[Value]) -> bool {
-    let mut prompt_blocked = false;
-    let mut last_finish_reason: Option<&str> = None;
-
-    for chunk in chunks {
-        if chunk
-            .get("promptFeedback")
-            .and_then(|pf| pf.get("blockReason"))
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty() && text != "BLOCK_REASON_UNSPECIFIED")
-        {
-            prompt_blocked = true;
-        }
-        if let Some(reason) = chunk
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|candidate| candidate.get("finishReason"))
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
-        {
-            last_finish_reason = Some(reason);
-        }
-    }
-
-    prompt_blocked || last_finish_reason.is_some_and(is_safety_or_refusal_finish_reason)
 }
 
 fn ingest_chunk_metadata(acc: &mut StreamAccumulator, chunk: &Value) -> Result<(), GoogleError> {
@@ -341,9 +291,9 @@ fn ingest_chunk_metadata(acc: &mut StreamAccumulator, chunk: &Value) -> Result<(
         .and_then(|arr| arr.first())
         .and_then(|candidate| candidate.get("finishReason"))
         .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty() && *text != "FINISH_REASON_UNSPECIFIED")
+        .and_then(GeminiFinishReason::parse)
     {
-        acc.finish_reason = Some(reason.to_owned());
+        acc.finish_reason = Some(reason);
     }
 
     Ok(())
@@ -357,6 +307,16 @@ async fn ingest_chunk(
     gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
     ingest_chunk_metadata(acc, chunk)?;
+    ingest_chunk_content(acc, chunk, ctx, id_alloc, gate).await
+}
+
+async fn ingest_chunk_content(
+    acc: &mut StreamAccumulator,
+    chunk: &Value,
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    gate: &mut EventGate<'_>,
+) -> Result<(), GoogleError> {
     ensure_acknowledged(acc, ctx, gate).await?;
     if acc.is_isolated_response() {
         return Ok(());
@@ -371,7 +331,11 @@ async fn ingest_chunk(
         .and_then(Value::as_array)
     {
         for (part_idx, part) in parts_arr.iter().enumerate() {
-            ingest_part(acc, part, part_idx == 0, ctx, id_alloc, gate).await?;
+            if part_idx > 0 {
+                flush_text_healer(acc, ctx, gate).await?;
+                acc.guards.reset_thinking_harmony_scanner();
+            }
+            ingest_part(acc, part, ctx, id_alloc, gate).await?;
         }
     }
 
@@ -381,7 +345,6 @@ async fn ingest_chunk(
 async fn ingest_part(
     acc: &mut StreamAccumulator,
     part: &Value,
-    allow_coalesce: bool,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     gate: &mut EventGate<'_>,
@@ -454,7 +417,6 @@ async fn ingest_part(
             acc.parts.last(),
             thought_sig.as_deref(),
             ThoughtOrigin::Native,
-            allow_coalesce,
         ) {
             acc.guards.reset_thinking_harmony_scanner();
         }
@@ -472,13 +434,7 @@ async fn ingest_part(
             .await?;
         }
 
-        append_thought_part(
-            acc,
-            piece,
-            thought_sig,
-            ThoughtOrigin::Native,
-            allow_coalesce,
-        );
+        append_thought_part(acc, piece, thought_sig, ThoughtOrigin::Native);
         return Ok(());
     }
 
@@ -500,9 +456,8 @@ async fn ingest_part(
         });
         let starts_after_signed_text =
             acc.active_text_signature.is_some() && thought_sig.is_none() && !piece.is_empty();
-        if !allow_coalesce || sig_conflicts {
+        if sig_conflicts {
             flush_text_healer(acc, ctx, gate).await?;
-            acc.text_coalesce_state = TextCoalesceState::StartNewPart;
         } else if starts_after_signed_text {
             // Preserve active `StreamMarkupHealer` state mid-stream across signed->unsigned
             // continuations while keeping unsigned chunks isolated from signed lookahead tails
@@ -513,8 +468,6 @@ async fn ingest_part(
             }
         }
 
-        let effective_allow_coalesce = allow_coalesce && acc.text_coalesce_state.allows_coalesce();
-
         if piece.is_empty() {
             if let Some(sig) = thought_sig {
                 if acc.guards.has_visible_holdback() {
@@ -522,7 +475,7 @@ async fn ingest_part(
                         >= MAX_TRAILING_EMPTY_TEXT_SIGNATURES
                     {
                         if let Some(evicted) = acc.trailing_empty_text_signatures.pop_front() {
-                            append_text_part(acc, "", Some(evicted), effective_allow_coalesce);
+                            append_text_part(acc, "", Some(evicted));
                         }
                     }
                     acc.trailing_empty_text_signatures.push_back(sig);
@@ -532,7 +485,7 @@ async fn ingest_part(
                     acc.healer_tail_ownership = HealerTailOwnership::Detached;
                 } else {
                     acc.active_text_signature = Some(sig.clone());
-                    append_text_part(acc, "", Some(sig), effective_allow_coalesce);
+                    append_text_part(acc, "", Some(sig));
                 }
             }
             return Ok(());
@@ -565,12 +518,10 @@ async fn ingest_part(
         match guarded.order {
             HealedEmitOrder::TextThenThinking => {
                 if has_text {
-                    let coalesce_text =
-                        drain_trailing_empty_signatures(acc, effective_allow_coalesce);
+                    drain_trailing_empty_signatures(acc);
                     let sig = effective_sig.take();
                     emitted_signed_text = sig.is_some();
-                    emit_text_delta(acc, guarded.chunk.text_delta, sig, coalesce_text, ctx, gate)
-                        .await?;
+                    emit_text_delta(acc, guarded.chunk.text_delta, sig, ctx, gate).await?;
                 }
                 if has_thinking {
                     emit_healed_thinking_delta(acc, guarded.chunk.thinking_delta, ctx, gate)
@@ -578,7 +529,7 @@ async fn ingest_part(
                     emitted_signed_text = false;
                 }
                 if !has_text && !acc.guards.has_pending_healer_state() {
-                    let _ = drain_trailing_empty_signatures(acc, effective_allow_coalesce);
+                    drain_trailing_empty_signatures(acc);
                 }
             }
             HealedEmitOrder::ThinkingThenText => {
@@ -587,19 +538,12 @@ async fn ingest_part(
                         .await?;
                 }
                 if has_text {
-                    let coalesce_text = drain_trailing_empty_signatures(
-                        acc,
-                        effective_allow_coalesce && !has_thinking,
-                    );
+                    drain_trailing_empty_signatures(acc);
                     let sig = effective_sig.take();
                     emitted_signed_text = sig.is_some();
-                    emit_text_delta(acc, guarded.chunk.text_delta, sig, coalesce_text, ctx, gate)
-                        .await?;
+                    emit_text_delta(acc, guarded.chunk.text_delta, sig, ctx, gate).await?;
                 } else if !acc.guards.has_pending_healer_state() {
-                    let _ = drain_trailing_empty_signatures(
-                        acc,
-                        effective_allow_coalesce && !has_thinking,
-                    );
+                    drain_trailing_empty_signatures(acc);
                 }
             }
         }
@@ -615,7 +559,7 @@ async fn ingest_part(
             if acc.guards.has_pending_healer_state() {
                 acc.pending_text_signature = Some(remaining_sig);
             } else {
-                append_text_part(acc, "", Some(remaining_sig), effective_allow_coalesce);
+                append_text_part(acc, "", Some(remaining_sig));
             }
         }
     }
@@ -644,7 +588,6 @@ async fn flush_text_healer(
     let tail = acc.guards.flush_text()?;
     let mut pending_sig = acc.pending_text_signature.take();
     let trailing_empty_sigs: Vec<String> = acc.trailing_empty_text_signatures.drain(..).collect();
-    let flush_allow_coalesce = std::mem::take(&mut acc.text_coalesce_state).allows_coalesce();
     let active_sig = acc.active_text_signature.take();
     let tail_ownership = std::mem::take(&mut acc.healer_tail_ownership);
 
@@ -652,22 +595,20 @@ async fn flush_text_healer(
     if emitted_thinking {
         emit_healed_thinking_delta(acc, tail.thinking_delta, ctx, gate).await?;
     }
-    let emitted_text = !tail.text_delta.is_empty();
-    if emitted_text {
-        let can_extend_signed_piece = pending_sig.is_none()
+    if !tail.text_delta.is_empty() {
+        let can_extend_signed_segment = pending_sig.is_none()
             && !emitted_thinking
-            && flush_allow_coalesce
             && tail_ownership.extends_last_signed_piece()
             && active_sig.is_some()
             && matches!(
                 acc.parts.last(),
-                Some(PartState::Text { pieces })
-                    if pieces
+                Some(PartState::Text { segments, .. })
+                    if segments
                         .last()
-                        .and_then(|piece| piece.thought_signature.as_deref())
+                        .and_then(|segment| segment.thought_signature.as_deref())
                         == active_sig.as_deref()
             );
-        if can_extend_signed_piece {
+        if can_extend_signed_segment {
             ensure_acknowledged(acc, ctx, gate).await?;
             send_gate_event(
                 gate,
@@ -676,49 +617,31 @@ async fn flush_text_healer(
                 },
             )
             .await?;
-            if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
-                if let Some(last_piece) = pieces.last_mut() {
-                    last_piece.text.push_str(&tail.text_delta);
+            if let Some(PartState::Text { text, segments }) = acc.parts.last_mut() {
+                text.push_str(&tail.text_delta);
+                if let Some(last_segment) = segments.last_mut() {
+                    last_segment.byte_len =
+                        last_segment.byte_len.saturating_add(tail.text_delta.len());
                 }
             }
-            acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
         } else {
-            emit_text_delta(
-                acc,
-                tail.text_delta,
-                pending_sig.take(),
-                flush_allow_coalesce && !emitted_thinking,
-                ctx,
-                gate,
-            )
-            .await?;
+            emit_text_delta(acc, tail.text_delta, pending_sig.take(), ctx, gate).await?;
         }
     }
     if let Some(remaining_sig) = pending_sig {
-        append_text_part(
-            acc,
-            "",
-            Some(remaining_sig),
-            flush_allow_coalesce && !emitted_thinking,
-        );
+        append_text_part(acc, "", Some(remaining_sig));
     }
-    let mut coalesce_trailing = emitted_text || (flush_allow_coalesce && !emitted_thinking);
     for trailing_sig in trailing_empty_sigs {
-        append_text_part(acc, "", Some(trailing_sig), coalesce_trailing);
-        coalesce_trailing = true;
+        append_text_part(acc, "", Some(trailing_sig));
     }
     Ok(())
 }
 
-/// Emit any deferred empty-text `thoughtSignature` carriers without attaching them onto
-/// subsequent unsigned or differently signed text deltas. Returns the `allow_coalesce` flag for
-/// the text delta emitted immediately afterward.
-fn drain_trailing_empty_signatures(acc: &mut StreamAccumulator, mut allow_coalesce: bool) -> bool {
+/// Emit deferred empty-text `thoughtSignature` carriers before a subsequent text delta.
+fn drain_trailing_empty_signatures(acc: &mut StreamAccumulator) {
     while let Some(trailing_sig) = acc.trailing_empty_text_signatures.pop_front() {
-        append_text_part(acc, "", Some(trailing_sig), allow_coalesce);
-        allow_coalesce = true;
+        append_text_part(acc, "", Some(trailing_sig));
     }
-    allow_coalesce
 }
 
 async fn emit_healed_thinking_delta(
@@ -738,7 +661,7 @@ async fn emit_healed_thinking_delta(
         },
     )
     .await?;
-    append_thought_part(acc, &delta, None, ThoughtOrigin::Healed, true);
+    append_thought_part(acc, &delta, None, ThoughtOrigin::Healed);
     Ok(())
 }
 
@@ -746,7 +669,6 @@ async fn emit_text_delta(
     acc: &mut StreamAccumulator,
     delta: String,
     thought_sig: Option<String>,
-    allow_coalesce: bool,
     ctx: &ParseContext,
     gate: &mut EventGate<'_>,
 ) -> Result<(), GoogleError> {
@@ -761,7 +683,7 @@ async fn emit_text_delta(
         },
     )
     .await?;
-    append_text_part(acc, &delta, thought_sig, allow_coalesce);
+    append_text_part(acc, &delta, thought_sig);
     Ok(())
 }
 
@@ -769,22 +691,21 @@ fn can_continue_thought_scanner(
     last_part: Option<&PartState>,
     thought_sig: Option<&str>,
     origin: ThoughtOrigin,
-    allow_coalesce: bool,
 ) -> bool {
-    allow_coalesce
-        && matches!(
-            last_part,
-            Some(PartState::Thought {
-                pieces,
-                origin: existing_origin,
-            }) if *existing_origin == origin
-                && !pieces.last().is_some_and(|last| {
-                    last.thought_signature
-                        .as_deref()
-                        .zip(thought_sig)
-                        .is_some_and(|(existing, incoming)| existing != incoming)
-                })
-        )
+    matches!(
+        last_part,
+        Some(PartState::Thought {
+            segments,
+            origin: existing_origin,
+            ..
+        }) if *existing_origin == origin
+            && !segments.last().is_some_and(|last| {
+                last.thought_signature
+                    .as_deref()
+                    .zip(thought_sig)
+                    .is_some_and(|(existing, incoming)| existing != incoming)
+            })
+    )
 }
 
 fn append_thought_part(
@@ -792,63 +713,47 @@ fn append_thought_part(
     piece: &str,
     thought_sig: Option<String>,
     origin: ThoughtOrigin,
-    allow_coalesce: bool,
 ) {
-    // Keep consecutive streamed thought chunks of the same origin inside one logical Reasoning
-    // block while preserving exact per-piece signature boundaries for replay (never merging
-    // distinct parts within the same chunk, mixing native and healer-routed reasoning, or
-    // merging signed and unsigned chunks together).
-    if allow_coalesce {
-        if let Some(PartState::Thought {
-            pieces,
-            origin: existing_origin,
-        }) = acc.parts.last_mut()
-        {
-            if *existing_origin == origin {
-                push_text_piece(pieces, piece, thought_sig);
-                return;
-            }
+    if let Some(PartState::Thought {
+        text,
+        segments,
+        origin: existing_origin,
+    }) = acc.parts.last_mut()
+    {
+        if *existing_origin == origin {
+            push_text_segment(text, segments, piece, thought_sig);
+            return;
         }
     }
     if !piece.is_empty() || thought_sig.is_some() {
+        let mut text = String::new();
+        let mut segments = Vec::new();
+        push_text_segment(&mut text, &mut segments, piece, thought_sig);
         acc.parts.push(PartState::Thought {
-            pieces: vec![TextPiece {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            }],
+            text,
+            segments,
             origin,
         });
     }
 }
 
-fn append_text_part(
-    acc: &mut StreamAccumulator,
-    piece: &str,
-    thought_sig: Option<String>,
-    allow_coalesce: bool,
-) {
+fn append_text_part(acc: &mut StreamAccumulator, piece: &str, thought_sig: Option<String>) {
     let is_unsigned = thought_sig.is_none();
-    if allow_coalesce {
-        if let Some(PartState::Text { pieces }) = acc.parts.last_mut() {
-            push_text_piece(pieces, piece, thought_sig);
-            if is_unsigned {
-                acc.active_text_signature = None;
-            }
-            acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
-            return;
-        }
-    }
-    if !piece.is_empty() || thought_sig.is_some() {
-        acc.parts.push(PartState::Text {
-            pieces: vec![TextPiece {
-                text: piece.to_owned(),
-                thought_signature: thought_sig,
-            }],
-        });
+    if let Some(PartState::Text { text, segments }) = acc.parts.last_mut() {
+        push_text_segment(text, segments, piece, thought_sig);
         if is_unsigned {
             acc.active_text_signature = None;
         }
-        acc.text_coalesce_state = TextCoalesceState::AllowCoalesce;
+        return;
+    }
+    if !piece.is_empty() || thought_sig.is_some() {
+        let mut text = String::new();
+        let mut segments = Vec::new();
+        push_text_segment(&mut text, &mut segments, piece, thought_sig);
+        acc.parts.push(PartState::Text { text, segments });
+        if is_unsigned {
+            acc.active_text_signature = None;
+        }
     }
 }
 

@@ -146,7 +146,9 @@ impl<'a> EncodeOptions<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedGenerateContentRequest {
     /// Target Gemini REST URL (`:streamGenerateContent?alt=sse` or `:generateContent`).
-    pub endpoint_url: String,
+    ///
+    /// Kept crate-private so a validated encoded request cannot be redirected before transport.
+    pub(crate) endpoint_url: String,
     /// Serialized Gemini `GenerateContent` JSON request body.
     pub body: Value,
     /// Serialized UTF-8 JSON bytes ready for `HttpBrokerRequest.body`.
@@ -159,6 +161,13 @@ pub struct EncodedGenerateContentRequest {
     pub compatibility_key: ReplayCompatibilityKey,
     /// Count of foreign or compatibility-mismatched `ReplayAttachment`s safely stripped.
     pub stripped_foreign_attachments: usize,
+}
+
+impl EncodedGenerateContentRequest {
+    /// Return the validated Gemini REST endpoint selected for this request.
+    pub fn endpoint_url(&self) -> &str {
+        &self.endpoint_url
+    }
 }
 
 /// Resolve effective model identifier (`plan.model` falls back to `config.model`).
@@ -244,7 +253,7 @@ pub fn encode_generate_content_request_with_options(
         let _ = validate_model_id(&plan.model)?;
     }
     let model = effective_model(config, plan);
-    let endpoint_url = config.try_endpoint_url_for_model(model)?;
+    let endpoint_url = config.endpoint_url_for_model(model)?;
     let compat_key = config.compatibility_key_for_model(model);
     let covered_entries: Vec<u64> = plan
         .messages

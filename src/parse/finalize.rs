@@ -12,11 +12,7 @@ use oms_provider_support::{EventGate, scrub_error_label};
 
 use super::{
     ExplicitIdField, ParseContext, PartState, StreamAccumulator, ensure_acknowledged,
-    finish::{
-        aborted_finish_reason, determine_finish_reason, is_malformed_finish_reason,
-        is_safety_or_refusal_finish_reason,
-    },
-    join_pieces, pieces_to_segments, send_gate_event,
+    send_gate_event,
 };
 use crate::{
     config::PROVIDER_MODULE_ID,
@@ -42,7 +38,7 @@ pub(super) async fn finalize_turn(
     // Emit `ProviderEvent::RefusalDiagnostic` and isolate blocked content from
     // canonical `assistant_content` and `tool_calls`!
     // ------------------------------------------------------------------------
-    if let Some(ref block_reason) = acc.prompt_block_reason {
+    if let Some(block_reason) = &acc.prompt_block_reason {
         let msg = acc
             .prompt_block_message
             .as_deref()
@@ -78,14 +74,15 @@ pub(super) async fn finalize_turn(
         return Ok(result);
     }
 
-    if let Some(ref reason) = acc.finish_reason {
-        if is_safety_or_refusal_finish_reason(reason) {
-            let msg = format!("Gemini response isolated due to finishReason={reason}");
+    if let Some(reason) = &acc.finish_reason {
+        if reason.is_isolated() {
+            let raw_reason = reason.as_str();
+            let msg = format!("Gemini response isolated due to finishReason={raw_reason}");
             send_gate_event(
                 gate,
                 ProviderEvent::RefusalDiagnostic {
                     message: msg,
-                    provider_code: Some(reason.clone()),
+                    provider_code: Some(raw_reason.to_owned()),
                 },
             )
             .await?;
@@ -93,17 +90,11 @@ pub(super) async fn finalize_turn(
                 send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
             }
 
-            let finish_reason = if is_malformed_finish_reason(reason) {
-                ProviderFinishReason::Error
-            } else {
-                ProviderFinishReason::ContentFilter
-            };
-
             let result = ProviderTurnResult {
                 response_id: acc.response_id,
                 assistant_content: Vec::new(),
                 tool_calls: Vec::new(),
-                finish_reason,
+                finish_reason: reason.provider_finish_reason(false),
                 usage,
                 replay_attachments: Vec::new(),
                 continuation: None,
@@ -116,8 +107,21 @@ pub(super) async fn finalize_turn(
     // A reply that was broken off (e.g. `OTHER`, `LANGUAGE`, `TOO_MANY_TOOL_CALLS`)
     // keeps arrived text and unsigned reasoning, but never proposes or executes tool calls
     // or produces replay attachments.
-    if let Some(finish_reason) = aborted_finish_reason(acc.finish_reason.as_deref()) {
+    if let Some(reason) = acc
+        .finish_reason
+        .as_ref()
+        .filter(|reason| reason.is_aborted())
+    {
+        let raw_reason = reason.as_str().to_owned();
         let assistant_content = broken_off_content(&acc.parts);
+        send_gate_event(
+            gate,
+            ProviderEvent::RefusalDiagnostic {
+                message: format!("Gemini reply broken off with finishReason={raw_reason}"),
+                provider_code: Some(raw_reason),
+            },
+        )
+        .await?;
 
         if has_usage {
             send_gate_event(gate, ProviderEvent::UsageUpdate(usage)).await?;
@@ -127,7 +131,7 @@ pub(super) async fn finalize_turn(
             response_id: acc.response_id,
             assistant_content,
             tool_calls: Vec::new(),
-            finish_reason,
+            finish_reason: ProviderFinishReason::Error,
             usage,
             replay_attachments: Vec::new(),
             continuation: None,
@@ -151,19 +155,18 @@ pub(super) async fn finalize_turn(
     let mut part_index = 0usize;
     for part in acc.parts {
         let is_sent_back = match part {
-            PartState::Thought { pieces, .. } => {
-                let text = join_pieces(&pieces);
-                let first_sig = pieces
+            PartState::Thought { text, segments, .. } => {
+                let first_sig = segments
                     .iter()
-                    .find_map(|piece| piece.thought_signature.clone());
+                    .find_map(|segment| segment.thought_signature.clone());
                 let has_sig = first_sig.is_some();
-                if let Some(ref sig) = first_sig {
+                if let Some(sig) = &first_sig {
                     signed_parts.push(GoogleSignedPartRecord {
                         part_index,
                         kind: GoogleSignedPartKind::Thought,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
-                        segments: pieces_to_segments(&pieces),
+                        segments,
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
@@ -178,19 +181,18 @@ pub(super) async fn finalize_turn(
                 has_sig
             }
 
-            PartState::Text { pieces } => {
-                let text = join_pieces(&pieces);
-                let first_sig = pieces
+            PartState::Text { text, segments } => {
+                let first_sig = segments
                     .iter()
-                    .find_map(|piece| piece.thought_signature.clone());
+                    .find_map(|segment| segment.thought_signature.clone());
                 let has_sig = first_sig.is_some();
-                if let Some(ref sig) = first_sig {
+                if let Some(sig) = &first_sig {
                     signed_parts.push(GoogleSignedPartRecord {
                         part_index,
                         kind: GoogleSignedPartKind::Text,
                         thought_signature: sig.clone(),
                         text: Some(text.clone()),
-                        segments: pieces_to_segments(&pieces),
+                        segments,
                         tool_name: None,
                         provider_call_id: None,
                         logical_call_id: None,
@@ -286,7 +288,12 @@ pub(super) async fn finalize_turn(
         send_gate_event(gate, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
     }
 
-    let finish_reason = determine_finish_reason(has_host_tool_calls, acc.finish_reason.as_deref());
+    let finish_reason = acc
+        .finish_reason
+        .as_ref()
+        .map_or(ProviderFinishReason::Stop, |reason| {
+            reason.provider_finish_reason(has_host_tool_calls)
+        });
 
     let result = ProviderTurnResult {
         response_id: acc.response_id,
@@ -461,19 +468,18 @@ fn build_replay_attachments(
 fn broken_off_content(parts: &[PartState]) -> Vec<ContentBlock> {
     let mut content: Vec<ContentBlock> = Vec::new();
     for part in parts {
-        let (PartState::Text { pieces } | PartState::Thought { pieces, .. }) = part else {
+        let (PartState::Text { text, .. } | PartState::Thought { text, .. }) = part else {
             continue;
         };
-        let text = join_pieces(pieces);
         if text.is_empty() {
             continue;
         }
 
         content.push(if matches!(part, PartState::Text { .. }) {
-            ContentBlock::Text { text }
+            ContentBlock::Text { text: text.clone() }
         } else {
             ContentBlock::Reasoning {
-                text,
+                text: text.clone(),
                 signature: None,
             }
         });

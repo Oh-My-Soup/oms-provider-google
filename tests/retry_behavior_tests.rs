@@ -188,6 +188,14 @@ fn default_config() -> GoogleGeminiConfig {
     .with_thinking(GoogleThinkingConfig::with_level(GoogleThinkingLevel::High))
 }
 
+#[test]
+fn incomplete_stream_maps_to_connection_lost_for_runtime_fallback() {
+    let error = SdkError::from(GoogleError::IncompleteStream(
+        "EOF before finishReason".to_owned(),
+    ));
+    assert!(matches!(error, SdkError::ConnectionLost(_)));
+}
+
 fn user_message(entry_id: u64, content: Vec<ContentBlock>) -> CanonicalMessage {
     CanonicalMessage {
         entry_id,

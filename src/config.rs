@@ -51,8 +51,6 @@ pub const MAX_API_BASE_URL_LEN: usize = 4_096;
 /// Maximum length in bytes of a Google `cachedContent` resource reference (`CS-37`).
 pub const MAX_CACHED_CONTENT_NAME_LEN: usize = 512;
 
-const MAX_ENDPOINT_URL_LEN: usize = MAX_API_BASE_URL_LEN + MAX_MODEL_ID_LEN + 64;
-
 /// Brokered authentication header convention for Google Gemini endpoints.
 ///
 /// The provider NEVER holds raw API keys or bearer tokens and NEVER embeds credentials
@@ -412,25 +410,13 @@ impl GoogleGeminiConfig {
     ///
     /// Never embeds API keys or OAuth tokens in query parameters; credentials flow exclusively via
     /// [`oms_contracts::HttpBrokerRequest::credential_header`].
-    pub fn try_endpoint_url_for_model(&self, model: &str) -> Result<String, GoogleError> {
+    pub fn endpoint_url_for_model(&self, model: &str) -> Result<String, GoogleError> {
         resolve_google_endpoint_for_model(self, model)
-    }
-
-    /// Resolve the exact Gemini `GenerateContent` HTTP endpoint URL for `model`.
-    ///
-    /// Returns an empty string if `self.api_base_url` or `model` fails validation; prefer
-    /// [`Self::try_endpoint_url_for_model`] when handling untrusted configuration or per-request
-    /// model overrides.
-    ///
-    /// Never embeds API keys in query parameters; credentials flow exclusively via
-    /// [`oms_contracts::HttpBrokerRequest::credential_header`].
-    pub fn endpoint_url_for_model(&self, model: &str) -> String {
-        self.try_endpoint_url_for_model(model).unwrap_or_default()
     }
 
     /// Validate structural and security invariants of this configuration fail-closed.
     pub fn validate(&self) -> Result<(), GoogleError> {
-        let _ = self.try_endpoint_url_for_model(&self.model)?;
+        let _ = self.endpoint_url_for_model(&self.model)?;
         if self.compat_class.trim().is_empty() {
             return Err(GoogleError::InvalidConfig(
                 "compat_class must not be empty".to_owned(),
@@ -545,17 +531,20 @@ pub fn resolve_google_endpoint(
     config: &GoogleGeminiConfig,
     model_override: Option<&str>,
 ) -> Result<String, GoogleError> {
-    let chosen_model = match model_override {
-        Some(name) if !name.is_empty() => name,
-        _ => config.model.as_str(),
-    };
+    let chosen_model = model_override
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| config.model.trim());
     resolve_google_endpoint_for_model(config, chosen_model)
 }
 
-pub(crate) fn validate_resolved_endpoint_url(raw_url: &str) -> Result<(), GoogleError> {
-    let parsed = parse_and_validate_raw_url(raw_url, MAX_ENDPOINT_URL_LEN, "endpoint_url")?;
-    validate_complete_endpoint_path(parsed.path())?;
-    Ok(())
+fn validate_complete_endpoint_query(parsed: &Url) -> Result<(), GoogleError> {
+    match parsed.query() {
+        None | Some("alt=sse") => Ok(()),
+        Some(_) => Err(GoogleError::InvalidConfig(
+            "complete Google Gemini endpoint URL query must be exactly `alt=sse`".to_owned(),
+        )),
+    }
 }
 
 fn resolve_google_endpoint_for_model(
@@ -627,6 +616,7 @@ fn parse_and_validate_api_base_url(raw_base: &str) -> Result<(Url, bool), Google
     let is_complete_endpoint = is_complete_endpoint_path(parsed.path());
     if is_complete_endpoint {
         validate_complete_endpoint_path(parsed.path())?;
+        validate_complete_endpoint_query(&parsed)?;
         let trimmed_path = parsed.path().trim_end_matches('/').to_owned();
         parsed.set_path(&trimmed_path);
     } else {

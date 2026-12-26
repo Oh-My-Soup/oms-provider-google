@@ -88,14 +88,14 @@ impl GenerateContentStreamParser {
         }
         if !self.acc.seen_any_chunk {
             return Err(StreamFinishError::PrematureEof(
-                GoogleError::MalformedResponse(
+                GoogleError::IncompleteStream(
                     "Google Gemini SSE stream contained zero response chunks".to_owned(),
                 ),
             ));
         }
-        if !self.done && !self.acc.has_end_marker() {
+        if !self.acc.has_end_marker() {
             return Err(StreamFinishError::PrematureEof(
-                GoogleError::MalformedResponse(
+                GoogleError::IncompleteStream(
                     "Google Gemini SSE stream ended before `finishReason`, so the reply is incomplete"
                         .to_owned(),
                 ),

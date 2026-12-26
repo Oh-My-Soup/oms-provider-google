@@ -189,7 +189,15 @@ impl RequestImagePlan {
                 continue;
             }
 
-            let max_raw_bytes = remaining_encoded_bytes / 4 * 3;
+            if remaining_encoded_bytes == 0 {
+                encoded_slots.insert(
+                    key,
+                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
+                );
+                continue;
+            }
+            let max_raw_bytes =
+                (MAX_TOTAL_INLINE_IMAGE_BYTES / 4 * 3).min(remaining_encoded_bytes / 4 * 3);
             match resolve_and_encode_image_ref_with_limit(
                 blob_ref,
                 media_type,
@@ -197,16 +205,16 @@ impl RequestImagePlan {
                 max_raw_bytes,
                 None,
             ) {
-                Ok(encoded) => {
+                Ok(encoded) if encoded.base64_data().len() <= remaining_encoded_bytes => {
                     inline_images += 1;
-                    remaining_encoded_bytes =
-                        remaining_encoded_bytes.saturating_sub(encoded.base64_data().len());
+                    remaining_encoded_bytes -= encoded.base64_data().len();
                     encoded_slots.insert(
                         key,
                         ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
                     );
                 }
-                Err(
+                Ok(_)
+                | Err(
                     ImageEncodeError::MissingPayload { .. }
                     | ImageEncodeError::PayloadTooLarge { .. }
                     | ImageEncodeError::UnsupportedMediaType { .. }
