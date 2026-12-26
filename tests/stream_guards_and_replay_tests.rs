@@ -29,14 +29,14 @@ use oms_provider_google::{
     GEMINI_25_PRO_MAX_THINKING_BUDGET, GOOGLE_PER_USER_QUOTA_PATH, GOOGLE_QUOTA_SUMMARY_PATH,
     GoogleAuthMode, GoogleError, GoogleGeminiConfig, GoogleGeminiProvider, GoogleQuotaEndpoint,
     GoogleQuotaFetcher, GoogleQuotaSnapshot, GoogleQuotaSource, GoogleQuotaStatus, GoogleQuotaUnit,
-    GoogleStreamGuardsConfig, GoogleStreamHooks, GoogleThinkingConfig, GoogleThinkingLevel,
-    GoogleThinkingMode, GoogleTurnOptions, InMemoryReplayPayloadStore, MAX_QUOTA_WINDOWS,
-    ParseContext, RetryPolicy, StreamHealEvent, ThinkingLoopEvent, clamp_gemini_thinking_budget,
-    effective_cache_retention, effective_service_tier,
+    GoogleSignedBlocksPayload, GoogleStreamGuardsConfig, GoogleStreamHooks, GoogleThinkingConfig,
+    GoogleThinkingLevel, GoogleThinkingMode, GoogleTurnOptions, InMemoryReplayPayloadStore,
+    MAX_QUOTA_WINDOWS, ParseContext, RetryPolicy, StreamHealEvent, ThinkingLoopEvent,
+    clamp_gemini_thinking_budget, effective_cache_retention, effective_service_tier,
     encode_generate_content_request_with_options, encode_service_tier, google_thinking_spec,
-    map_effort_to_google_thinking_level, parse_generate_content_body_with_guards,
-    parse_generate_content_stream_with_guards, parse_google_duration_ms,
-    parse_google_per_user_quota_json, parse_google_quota_error_body,
+    load_verified_payload, map_effort_to_google_thinking_level,
+    parse_generate_content_body_with_guards, parse_generate_content_stream_with_guards,
+    parse_google_duration_ms, parse_google_per_user_quota_json, parse_google_quota_error_body,
     parse_google_quota_summary_json, parse_google_rate_limit_headers, parse_iso8601_utc_unix_ms,
     resolve_google_thinking, resolve_google_thinking_effort, validate_cached_content_name,
 };
@@ -1494,6 +1494,22 @@ async fn stream_guards_preserve_verbatim_thought_signature_replay_roundtrip() {
             .iter()
             .any(|att| att.replay_mode == ReplayMode::SignedBlock)
     );
+    let signed_attachment = res1
+        .replay_attachments
+        .iter()
+        .find(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
+        .unwrap();
+    let payload_bytes = load_verified_payload(
+        provider.replay_store().as_ref(),
+        &signed_attachment.payload_ref,
+    )
+    .unwrap()
+    .unwrap();
+    let payload: GoogleSignedBlocksPayload = serde_json::from_slice(&payload_bytes).unwrap();
+    assert!(
+        payload.parts.iter().all(|part| part.segments.is_empty()),
+        "single-segment signed parts must use the record-level signature without duplicate segment metadata"
+    );
 
     let mut plan2 = user_plan("gemini-2.5-pro", "first");
     plan2.turn_id = TurnId::new(2);
@@ -2384,14 +2400,9 @@ async fn conflicting_thought_signature_flushes_buffered_healer_bytes_onto_origin
     .unwrap();
     assert_eq!(
         res1.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "a <".to_owned(),
-            },
-            ContentBlock::Text {
-                text: "b".to_owned(),
-            },
-        ]
+        vec![ContentBlock::Text {
+            text: "a <b".to_owned(),
+        }]
     );
 
     // Replay into next turn and verify exact verbatim (text, thoughtSignature) pairs.
@@ -2964,14 +2975,9 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
         .unwrap();
         assert_eq!(
             res.assistant_content,
-            vec![
-                ContentBlock::Text {
-                    text: "Signed".to_owned(),
-                },
-                ContentBlock::Text {
-                    text: buffered_prefix.to_owned(),
-                },
-            ],
+            vec![ContentBlock::Text {
+                text: format!("Signed{buffered_prefix}"),
+            }],
             "prefix={buffered_prefix:?}"
         );
         assert_eq!(
@@ -3108,9 +3114,9 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
         ]
     );
 
-    // Across streaming chunks when a trailing empty text carrier supplies SIG_2 while the second
-    // part still has held-back healer bytes: "<t" flushes unsigned and SIG_2 replays verbatim on
-    // its own empty carrier after "<t", never bleeding onto the unsigned first part or "<t".
+    // Across streaming chunks, a trailing empty text carrier supplies SIG_2 while the second
+    // part still has held-back healer bytes. The unsigned text coalesces canonically, and SIG_2
+    // replays verbatim on its own empty carrier without bleeding onto that text.
     let sse_cross_chunk_empty_sig = concat!(
         "data: {\"responseId\":\"gem_cross_empty_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Unsigned\"},{\"text\":\"<t\"}]}}]}\n\n",
         "data: {\"responseId\":\"gem_cross_empty_sig\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"SIG_2\"}]},\"finishReason\":\"STOP\"}]}\n\n"
@@ -3129,8 +3135,7 @@ async fn distinct_text_part_starting_with_healer_buffered_bytes_preserves_signat
     assert_eq!(
         replay_encoded_model_parts(&config, &res_cross_empty, &store_cross_empty),
         vec![
-            json!({ "text": "Unsigned" }),
-            json!({ "text": "<t" }),
+            json!({ "text": "Unsigned<t" }),
             json!({ "text": "", "thoughtSignature": "SIG_2" }),
         ]
     );
@@ -3724,18 +3729,24 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         )
         .await
         .unwrap();
-        let mut expected_blocks = vec![ContentBlock::Text {
-            text: "```rust\nlet sample = 1;".to_owned(),
-        }];
-        if let Some(thought) = expected_reasoning {
-            expected_blocks.push(ContentBlock::Reasoning {
-                text: thought.to_owned(),
-                signature: None,
-            });
-        }
-        expected_blocks.push(ContentBlock::Text {
-            text: expected_text.to_owned(),
-        });
+        let expected_blocks = if let Some(thought) = expected_reasoning {
+            vec![
+                ContentBlock::Text {
+                    text: "```rust\nlet sample = 1;".to_owned(),
+                },
+                ContentBlock::Reasoning {
+                    text: thought.to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: expected_text.to_owned(),
+                },
+            ]
+        } else {
+            vec![ContentBlock::Text {
+                text: format!("```rust\nlet sample = 1;{expected_text}"),
+            }]
+        };
         assert_eq!(res.assistant_content, expected_blocks, "adjacent {label}");
 
         let mut streamed_text = String::new();
@@ -3861,14 +3872,9 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
         .unwrap();
         assert_eq!(
             res_sig.assistant_content,
-            vec![
-                ContentBlock::Text {
-                    text: "```rust\nlet sample = 1;".to_owned(),
-                },
-                ContentBlock::Text {
-                    text: "After conflict".to_owned(),
-                },
-            ],
+            vec![ContentBlock::Text {
+                text: "```rust\nlet sample = 1;After conflict".to_owned(),
+            }],
             "{case_name}"
         );
     }
@@ -4033,14 +4039,9 @@ async fn stream_markup_healer_resets_code_fence_inline_code_indent_and_escape_st
     .unwrap();
     assert_eq!(
         res_bs_inline.assistant_content,
-        vec![
-            ContentBlock::Text {
-                text: "Path ends with \\".to_owned(),
-            },
-            ContentBlock::Text {
-                text: "`<think>literal code</think>`".to_owned(),
-            },
-        ]
+        vec![ContentBlock::Text {
+            text: "Path ends with \\`<think>literal code</think>`".to_owned(),
+        }]
     );
 }
 

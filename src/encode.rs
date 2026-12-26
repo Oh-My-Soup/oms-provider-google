@@ -146,7 +146,9 @@ impl<'a> EncodeOptions<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncodedGenerateContentRequest {
     /// Target Gemini REST URL (`:streamGenerateContent?alt=sse` or `:generateContent`).
-    pub endpoint_url: String,
+    ///
+    /// Kept crate-private so a validated encoded request cannot be redirected before transport.
+    pub(crate) endpoint_url: String,
     /// Serialized Gemini `GenerateContent` JSON request body.
     pub body: Value,
     /// Serialized UTF-8 JSON bytes ready for `HttpBrokerRequest.body`.
@@ -161,16 +163,25 @@ pub struct EncodedGenerateContentRequest {
     pub stripped_foreign_attachments: usize,
 }
 
-/// Resolve effective model identifier (`plan.model` falls back to `config.model`).
+impl EncodedGenerateContentRequest {
+    /// Return the validated Gemini REST endpoint selected for this request.
+    pub fn endpoint_url(&self) -> &str {
+        &self.endpoint_url
+    }
+}
+
+/// Resolve the effective model identifier.
+///
+/// Only a literally empty `plan.model` falls back to `config.model`; untrimmed non-empty values
+/// are preserved so validation rejects whitespace and control characters.
 pub fn effective_model<'a>(
     config: &'a GoogleGeminiConfig,
     plan: &'a ProviderRequestPlan,
 ) -> &'a str {
-    let plan_model = plan.model.trim();
-    if plan_model.is_empty() {
-        config.model.trim()
+    if plan.model.is_empty() {
+        &config.model
     } else {
-        plan_model
+        &plan.model
     }
 }
 
@@ -240,7 +251,7 @@ pub fn encode_generate_content_request_with_options(
         model_options.validate()?;
     }
 
-    if !plan.model.trim().is_empty() {
+    if !plan.model.is_empty() {
         let _ = validate_model_id(&plan.model)?;
     }
     let model = effective_model(config, plan);

@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::{
         Clock, EpochProvider, EpochSnapshot, GoogleGeminiConfig, LogicalCallIdAllocator,
-        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock, validate_resolved_endpoint_url,
+        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedGenerateContentRequest, ImagePayloadResolver,
@@ -315,15 +315,15 @@ impl GoogleGeminiProvider {
         &self,
         encoded: &EncodedGenerateContentRequest,
     ) -> Result<HttpBrokerRequest, GoogleError> {
-        self.build_http_request_with_epochs(encoded, self.epoch_provider.current_epochs())
+        Ok(self.build_http_request_with_epochs(encoded, self.epoch_provider.current_epochs()))
     }
 
     fn build_http_request_with_epochs(
         &self,
         encoded: &EncodedGenerateContentRequest,
         epochs: EpochSnapshot,
-    ) -> Result<HttpBrokerRequest, GoogleError> {
-        validate_resolved_endpoint_url(&encoded.endpoint_url)?;
+    ) -> HttpBrokerRequest {
+        // The crate-private endpoint came from the fail-closed request encoder.
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
         headers.insert(
@@ -335,7 +335,7 @@ impl GoogleGeminiProvider {
             },
         );
 
-        Ok(HttpBrokerRequest {
+        HttpBrokerRequest {
             method: "POST".to_owned(),
             url: encoded.endpoint_url.clone(),
             headers,
@@ -356,7 +356,7 @@ impl GoogleGeminiProvider {
             lease_epoch: epochs.lease_epoch,
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
-        })
+        }
     }
 
     /// Compute provider-specific [`ProjectionConstraints`] preserving atomic
@@ -497,10 +497,7 @@ impl GoogleGeminiProvider {
             return PreDeltaAttemptOutcome::FatalError(GoogleError::StreamReceiverClosed);
         }
 
-        let http_req = match self.build_http_request_with_epochs(encoded, epochs) {
-            Ok(req) => req,
-            Err(error) => return PreDeltaAttemptOutcome::FatalError(error),
-        };
+        let http_req = self.build_http_request_with_epochs(encoded, epochs);
 
         let response = match self.http_broker.execute_http_stream(http_req).await {
             Ok(response) => response,
