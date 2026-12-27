@@ -489,6 +489,8 @@ async fn tool_result_image_ref_encodes_for_gemini_2_followup_turn_and_gemini_3_f
     assert!(model_supports_function_response_parts(
         "models/gemini-4-hydrogen"
     ));
+    assert!(model_supports_function_response_parts("gemini-helium"));
+    assert!(model_supports_function_response_parts("gemini-pro-latest"));
 
     let png_bytes = b"\x89PNG\r\n\x1a\ntool-read-file-png".to_vec();
     let png_ref = sha256_blob_ref(&png_bytes);

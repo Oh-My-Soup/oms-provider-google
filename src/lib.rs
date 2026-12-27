@@ -23,8 +23,8 @@
 //!   fabricating synthetic native IDs), while rejecting missing/empty function names and
 //!   ordering parallel `functionResponse` parts canonically.
 //! - **Bounded Pre-Delta Retry (`R9`, `R13`)**: Retries transient HTTP statuses
-//!   (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` honoring `Retry-After`) and benign empty
-//!   completions strictly before any observable assistant delta is emitted downstream.
+//!   (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529` honoring `Retry-After`), incomplete
+//!   pre-delta streams, and benign empty completions without replaying observable output.
 //! - **Optional Streaming Markup Healing & Thinking-Loop Detection (`parse/guards.rs`)**: Wires
 //!   [`oms_provider_support::stream_heal::StreamMarkupHealer`] and
 //!   [`oms_provider_support::thinking_loop::ThinkingLoopDetector`] into SSE/JSON parsing to heal
@@ -42,9 +42,9 @@
 //!   mapping `SamplingParams` (`temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`)
 //!   into `generationConfig` (enforcing Gemini's 5-stop-sequence limit), `ServiceTier` onto
 //!   `serviceTier`, and `CacheRetention` / validated `cachedContent`.
-//! - **Safety / Recitation / Prompt-Block Isolation**: Isolates `SAFETY`, `RECITATION`,
-//!   `MALFORMED_FUNCTION_CALL`, and `promptFeedback.blockReason` into
-//!   `ProviderEvent::RefusalDiagnostic` rather than canonical user-visible replay.
+//! - **Safety / Refusal / Prompt-Block Isolation**: Isolates `SAFETY`, `RECITATION`,
+//!   `ESCALATION`, `PUP_LIMITED_DISABLED`, malformed function-call finishes, and
+//!   `promptFeedback.blockReason` into `ProviderEvent::RefusalDiagnostic`.
 
 #![forbid(unsafe_code)]
 

@@ -86,14 +86,16 @@ pub(super) fn encode_model_parts(
         while let Some(record) =
             signed.next_if(|record| record.part_index <= logical_index && is_whole_part(record))
         {
-            push_signed_parts(&mut parts, record);
+            push_signed_parts(&mut parts, record)?;
             logical_index += 1;
         }
         let signature = signed
             .next_if(|record| record.part_index == logical_index)
             .filter(|record| signs_block(record, block));
         match signature {
-            Some(record) if !record.segments.is_empty() => push_signed_parts(&mut parts, record),
+            Some(record) if !record.segments.is_empty() => {
+                push_signed_parts(&mut parts, record)?;
+            }
             Some(record) => {
                 if let Some(fields) = part.as_object_mut() {
                     fields.insert(
@@ -108,7 +110,7 @@ pub(super) fn encode_model_parts(
         logical_index += 1;
     }
     for record in signed.filter(|record| is_whole_part(record)) {
-        push_signed_parts(&mut parts, record);
+        push_signed_parts(&mut parts, record)?;
     }
     Ok(parts)
 }
@@ -117,37 +119,50 @@ pub(super) fn encode_model_parts(
 fn is_whole_part(record: &GoogleSignedPartRecord) -> bool {
     match record.kind {
         GoogleSignedPartKind::Thought => true,
-        GoogleSignedPartKind::Text => {
-            if record.segments.is_empty() {
-                record.text.as_deref().is_none_or(str::is_empty)
-            } else {
-                record
-                    .segments
-                    .iter()
-                    .all(|segment| segment.text.is_empty())
-            }
-        }
+        GoogleSignedPartKind::Text => record.text.as_deref().is_none_or(str::is_empty),
         GoogleSignedPartKind::FunctionCall => false,
     }
 }
 
-fn push_signed_parts(parts: &mut Vec<Value>, record: &GoogleSignedPartRecord) {
+fn push_signed_parts(
+    parts: &mut Vec<Value>,
+    record: &GoogleSignedPartRecord,
+) -> Result<(), GoogleError> {
+    let text = record.text.as_deref().unwrap_or_default();
     if record.segments.is_empty() {
-        let text = record.text.as_deref().unwrap_or_default();
         parts.push(wire_part(
             record.kind,
             text,
             Some(&record.thought_signature),
         ));
-    } else {
-        for segment in &record.segments {
-            parts.push(wire_part(
-                record.kind,
-                &segment.text,
-                segment.thought_signature.as_deref(),
-            ));
-        }
+        return Ok(());
     }
+
+    let mut offset = 0usize;
+    for segment in &record.segments {
+        let end = offset.checked_add(segment.byte_len).ok_or_else(|| {
+            GoogleError::ReplayIntegrityError(
+                "signed replay segment byte length overflowed".to_owned(),
+            )
+        })?;
+        let piece = text.get(offset..end).ok_or_else(|| {
+            GoogleError::ReplayIntegrityError(
+                "signed replay segment lengths do not align with UTF-8 text".to_owned(),
+            )
+        })?;
+        parts.push(wire_part(
+            record.kind,
+            piece,
+            segment.thought_signature.as_deref(),
+        ));
+        offset = end;
+    }
+    if offset != text.len() {
+        return Err(GoogleError::ReplayIntegrityError(
+            "signed replay segment lengths do not cover the full text".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn wire_part(kind: GoogleSignedPartKind, text: &str, signature: Option<&str>) -> Value {
@@ -162,15 +177,68 @@ fn wire_part(kind: GoogleSignedPartKind, text: &str, signature: Option<&str>) ->
     Value::Object(part)
 }
 
-fn segments_match_text(segments: &[GoogleSignedSegment], expected: &str) -> bool {
-    let mut rest = expected;
+fn validate_signed_record(record: &GoogleSignedPartRecord) -> Result<(), GoogleError> {
+    if record.thought_signature.is_empty() {
+        return Err(GoogleError::ReplayIntegrityError(
+            "signed replay record contains an empty thoughtSignature".to_owned(),
+        ));
+    }
+    if record.kind == GoogleSignedPartKind::FunctionCall {
+        if !record.segments.is_empty() || record.text.is_some() {
+            return Err(GoogleError::ReplayIntegrityError(
+                "functionCall signed replay record contains text segments".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let text = record.text.as_deref().ok_or_else(|| {
+        GoogleError::ReplayIntegrityError(
+            "text/thought signed replay record is missing its text".to_owned(),
+        )
+    })?;
+    let mut end = 0usize;
+    for segment in &record.segments {
+        if segment
+            .thought_signature
+            .as_deref()
+            .is_some_and(str::is_empty)
+        {
+            return Err(GoogleError::ReplayIntegrityError(
+                "signed replay segment contains an empty thoughtSignature".to_owned(),
+            ));
+        }
+        end = end.checked_add(segment.byte_len).ok_or_else(|| {
+            GoogleError::ReplayIntegrityError(
+                "signed replay segment byte lengths overflow usize".to_owned(),
+            )
+        })?;
+        if end > text.len() || !text.is_char_boundary(end) {
+            return Err(GoogleError::ReplayIntegrityError(
+                "signed replay segment does not end on a valid UTF-8 boundary".to_owned(),
+            ));
+        }
+    }
+    if !record.segments.is_empty() && end != text.len() {
+        return Err(GoogleError::ReplayIntegrityError(
+            "signed replay segment lengths do not cover the full text".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn segments_cover_text(segments: &[GoogleSignedSegment], text: &str) -> bool {
+    let mut offset = 0usize;
     for segment in segments {
-        let Some(next) = rest.strip_prefix(segment.text.as_str()) else {
+        let Some(end) = offset.checked_add(segment.byte_len) else {
             return false;
         };
-        rest = next;
+        if text.get(offset..end).is_none() {
+            return false;
+        }
+        offset = end;
     }
-    rest.is_empty()
+    offset == text.len()
 }
 
 /// Whether the signature record was made for `block`.
@@ -178,12 +246,8 @@ fn signs_block(record: &GoogleSignedPartRecord, block: &ContentBlock) -> bool {
     match block {
         ContentBlock::Text { text } => {
             record.kind == GoogleSignedPartKind::Text
-                && if record.segments.is_empty() {
-                    record.text.as_deref() == Some(text)
-                } else {
-                    record.text.as_deref().is_none_or(|full| full == text)
-                        && segments_match_text(&record.segments, text)
-                }
+                && record.text.as_deref() == Some(text)
+                && (record.segments.is_empty() || segments_cover_text(&record.segments, text))
         }
         ContentBlock::ToolCall(_) => record.kind == GoogleSignedPartKind::FunctionCall,
         _ => false,
@@ -252,6 +316,9 @@ pub(super) fn resolve_replay_attachments(
                 if payload.parts.is_empty() {
                     continue;
                 }
+                for record in &payload.parts {
+                    validate_signed_record(record)?;
+                }
                 if let Some(target_idx) =
                     find_reply_index(&plan.messages, &att.covered_entries, payload.turn_id)
                 {
@@ -318,4 +385,65 @@ fn find_reply_index(
                 .is_none_or(|parent| parent == last_covered)
     });
     is_reply.then_some(next_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_signed_record;
+    use crate::replay::{GoogleSignedPartKind, GoogleSignedPartRecord, GoogleSignedSegment};
+
+    fn text_record() -> GoogleSignedPartRecord {
+        GoogleSignedPartRecord {
+            part_index: 0,
+            kind: GoogleSignedPartKind::Text,
+            thought_signature: "sig".to_owned(),
+            text: Some("é".to_owned()),
+            segments: Vec::new(),
+            tool_name: None,
+            provider_call_id: None,
+            logical_call_id: None,
+        }
+    }
+
+    #[test]
+    fn signed_replay_records_validate_utf8_coverage_and_nonempty_signatures() {
+        let valid = GoogleSignedPartRecord {
+            segments: vec![GoogleSignedSegment {
+                byte_len: 2,
+                thought_signature: Some("sig".to_owned()),
+            }],
+            ..text_record()
+        };
+        assert!(validate_signed_record(&valid).is_ok());
+
+        let invalid_boundary = GoogleSignedPartRecord {
+            segments: vec![
+                GoogleSignedSegment {
+                    byte_len: 1,
+                    thought_signature: Some("sig".to_owned()),
+                },
+                GoogleSignedSegment {
+                    byte_len: 1,
+                    thought_signature: None,
+                },
+            ],
+            ..text_record()
+        };
+        assert!(validate_signed_record(&invalid_boundary).is_err());
+
+        let empty_record_signature = GoogleSignedPartRecord {
+            thought_signature: String::new(),
+            ..text_record()
+        };
+        assert!(validate_signed_record(&empty_record_signature).is_err());
+
+        let empty_segment_signature = GoogleSignedPartRecord {
+            segments: vec![GoogleSignedSegment {
+                byte_len: 2,
+                thought_signature: Some(String::new()),
+            }],
+            ..text_record()
+        };
+        assert!(validate_signed_record(&empty_segment_signature).is_err());
+    }
 }

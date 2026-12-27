@@ -83,6 +83,10 @@ pub enum GoogleError {
     #[error("malformed Google Gemini payload: {0}")]
     MalformedResponse(String),
 
+    /// A streaming response ended before Gemini supplied a terminal `finishReason`.
+    #[error("incomplete Google Gemini stream: {0}")]
+    IncompleteStream(String),
+
     /// Streaming thinking-loop detector interrupted a degenerate reasoning loop.
     #[error("Google Gemini thinking loop detected ({kind:?}): {detection}")]
     ThinkingLoopDetected {
@@ -193,6 +197,7 @@ impl From<GoogleError> for SdkError {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(img_err.to_string()),
                 ImageEncodeError::DigestMismatch(_) => Self::Internal(img_err.to_string()),
             },
+            GoogleError::IncompleteStream(message) => Self::connection_lost(message),
             GoogleError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

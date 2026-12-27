@@ -3,10 +3,33 @@
 use oms_contracts::{ProviderFinishReason, TokenUsage};
 use serde_json::Value;
 
-pub(super) fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "SAFETY"
+use super::sanitize_diagnostic_label;
+
+/// A Gemini finish reason parsed exactly once at the JSON boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GeminiFinishReason {
+    Stop,
+    MaxTokens,
+    Continuation,
+    Filtered(String),
+    Malformed(String),
+    Aborted(String),
+}
+
+impl GeminiFinishReason {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        let reason = raw.trim();
+        if reason.is_empty() || reason == "FINISH_REASON_UNSPECIFIED" {
+            return None;
+        }
+        Some(match reason {
+            "STOP" => Self::Stop,
+            "MAX_TOKENS" => Self::MaxTokens,
+            "CONTINUATION" => Self::Continuation,
+            "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL" => {
+                Self::Malformed(reason.to_owned())
+            }
+            "SAFETY"
             | "RECITATION"
             | "PROHIBITED_CONTENT"
             | "BLOCKLIST"
@@ -14,55 +37,42 @@ pub(super) fn is_safety_or_refusal_finish_reason(reason: &str) -> bool {
             | "IMAGE_SAFETY"
             | "IMAGE_RECITATION"
             | "IMAGE_PROHIBITED_CONTENT"
-            | "MALFORMED_FUNCTION_CALL"
-            | "MALFORMED_RESPONSE"
-            | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-pub(super) fn is_malformed_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL"
-    )
-}
-
-/// Non-normal Gemini termination reasons (other than safety/refusal/malformed isolation)
-/// that must never propose or execute tool calls or produce replay attachments.
-pub(super) fn aborted_finish_reason(finish_reason: Option<&str>) -> Option<ProviderFinishReason> {
-    match finish_reason? {
-        "STOP" | "MAX_TOKENS" | "CONTINUATION" => None,
-        reason if is_safety_or_refusal_finish_reason(reason) => None,
-        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
-        // means that the reply was broken off.
-        _ => Some(ProviderFinishReason::Error),
+            | "ESCALATION"
+            | "PUP_LIMITED_DISABLED" => Self::Filtered(reason.to_owned()),
+            _ => Self::Aborted(sanitize_diagnostic_label(reason)),
+        })
     }
-}
 
-pub(super) fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    finish_reason: Option<&str>,
-) -> ProviderFinishReason {
-    if let Some(reason) = finish_reason {
-        if is_malformed_finish_reason(reason) {
-            return ProviderFinishReason::Error;
-        }
-        if is_safety_or_refusal_finish_reason(reason) {
-            return ProviderFinishReason::ContentFilter;
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Stop => "STOP",
+            Self::MaxTokens => "MAX_TOKENS",
+            Self::Continuation => "CONTINUATION",
+            Self::Filtered(reason) | Self::Malformed(reason) | Self::Aborted(reason) => reason,
         }
     }
-    if let Some(aborted) = aborted_finish_reason(finish_reason) {
-        return aborted;
+
+    pub(super) const fn is_isolated(&self) -> bool {
+        matches!(self, Self::Filtered(_) | Self::Malformed(_))
     }
-    if has_host_tool_calls {
-        return ProviderFinishReason::ToolCalls;
+
+    pub(super) const fn is_aborted(&self) -> bool {
+        matches!(self, Self::Aborted(_))
     }
-    match finish_reason {
-        Some("STOP") | None => ProviderFinishReason::Stop,
-        Some("MAX_TOKENS" | "CONTINUATION") => ProviderFinishReason::Length,
-        // Every other reason, such as `OTHER`, `LANGUAGE`, or `TOO_MANY_TOOL_CALLS`,
-        // means that the reply was broken off.
-        Some(_) => ProviderFinishReason::Error,
+
+    pub(super) const fn provider_finish_reason(
+        &self,
+        has_host_tool_calls: bool,
+    ) -> ProviderFinishReason {
+        match self {
+            Self::Malformed(_) | Self::Aborted(_) => ProviderFinishReason::Error,
+            Self::Filtered(_) => ProviderFinishReason::ContentFilter,
+            Self::Stop | Self::MaxTokens | Self::Continuation if has_host_tool_calls => {
+                ProviderFinishReason::ToolCalls
+            }
+            Self::MaxTokens | Self::Continuation => ProviderFinishReason::Length,
+            Self::Stop => ProviderFinishReason::Stop,
+        }
     }
 }
 
@@ -102,40 +112,58 @@ pub(super) fn parse_usage_metadata(val: &Value) -> Option<TokenUsage> {
 
 #[cfg(test)]
 mod tests {
-    use oms_contracts::ProviderFinishReason::{
-        self, ContentFilter, Error, Length, Stop, ToolCalls,
-    };
+    use oms_contracts::ProviderFinishReason::{ContentFilter, Error, Length, Stop, ToolCalls};
 
-    use super::determine_finish_reason;
+    use super::GeminiFinishReason;
 
     #[test]
-    fn determine_finish_reason_gates_tool_calls_on_finish_reason() {
-        let cases: &[(Option<&str>, ProviderFinishReason, ProviderFinishReason)] = &[
-            (None, ToolCalls, Stop),
-            (Some("STOP"), ToolCalls, Stop),
-            (Some("MAX_TOKENS"), ToolCalls, Length),
-            (Some("CONTINUATION"), ToolCalls, Length),
-            (Some("OTHER"), Error, Error),
-            (Some("LANGUAGE"), Error, Error),
-            (Some("TOO_MANY_TOOL_CALLS"), Error, Error),
-            (Some("UNKNOWN_REASON"), Error, Error),
-            (Some(""), Error, Error),
-            (Some("SAFETY"), ContentFilter, ContentFilter),
-            (Some("RECITATION"), ContentFilter, ContentFilter),
-            (Some("MALFORMED_FUNCTION_CALL"), Error, Error),
-            (Some("UNEXPECTED_TOOL_CALL"), Error, Error),
+    fn finish_reason_is_parsed_and_classified_once() {
+        let cases = [
+            ("STOP", ToolCalls, Stop),
+            ("MAX_TOKENS", ToolCalls, Length),
+            ("CONTINUATION", ToolCalls, Length),
+            ("OTHER", Error, Error),
+            ("LANGUAGE", Error, Error),
+            ("TOO_MANY_TOOL_CALLS", Error, Error),
+            ("SAFETY", ContentFilter, ContentFilter),
+            ("RECITATION", ContentFilter, ContentFilter),
+            ("ESCALATION", ContentFilter, ContentFilter),
+            ("PUP_LIMITED_DISABLED", ContentFilter, ContentFilter),
+            ("MALFORMED_FUNCTION_CALL", Error, Error),
+            ("UNEXPECTED_TOOL_CALL", Error, Error),
         ];
-        for &(reason, expected_with_tools, expected_without_tools) in cases {
+        for (raw, expected_with_tools, expected_without_tools) in cases {
+            let reason = GeminiFinishReason::parse(raw).expect("specified finish reason");
             assert_eq!(
-                determine_finish_reason(true, reason),
+                reason.provider_finish_reason(true),
                 expected_with_tools,
-                "has_host_tool_calls=true finish_reason={reason:?}"
+                "{raw}"
             );
             assert_eq!(
-                determine_finish_reason(false, reason),
+                reason.provider_finish_reason(false),
                 expected_without_tools,
-                "has_host_tool_calls=false finish_reason={reason:?}"
+                "{raw}"
             );
         }
+        assert!(GeminiFinishReason::parse("").is_none());
+        assert!(GeminiFinishReason::parse(" FINISH_REASON_UNSPECIFIED ").is_none());
+        assert_eq!(
+            GeminiFinishReason::parse(" STOP "),
+            Some(GeminiFinishReason::Stop)
+        );
+    }
+
+    #[test]
+    fn unknown_finish_reason_is_scrubbed_bounded_and_control_safe() {
+        let raw = format!("  Bearer tok_123\r\n\u{1b}[31m{}", "x".repeat(256));
+        let reason = GeminiFinishReason::parse(&raw).expect("unknown reason");
+        let GeminiFinishReason::Aborted(clean) = reason else {
+            panic!("unknown finish reason must be aborted");
+        };
+        assert!(clean.contains("[REDACTED]"));
+        assert!(!clean.contains("tok_123"));
+        assert!(!clean.chars().any(char::is_control));
+        assert!(clean.len() <= 131);
+        assert_eq!(clean, clean.trim());
     }
 }

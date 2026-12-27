@@ -170,9 +170,9 @@ impl RequestImagePlan {
         let mut remaining_encoded_bytes = MAX_TOTAL_INLINE_IMAGE_BYTES;
         let mut inline_images = 0usize;
 
-        // Walk newest -> oldest so recent images consume the 16 MiB base64 budget first. The
-        // resolver gets the rest of the budget as its limit, so an image that does not fit is
-        // neither read nor encoded, and takes nothing from older images.
+        // Walk newest -> oldest so recent images consume the 16 MiB base64 budget first. Translate
+        // the remaining encoded budget into the resolver's raw-byte limit, so an image that does
+        // not fit is neither read nor encoded and takes nothing from older images.
         for (key, blob_ref, media_type) in slots.into_iter().rev() {
             let Ok(parsed_mime) = AllowedImageMime::parse(media_type) else {
                 encoded_slots.insert(
@@ -189,6 +189,13 @@ impl RequestImagePlan {
                 continue;
             }
 
+            if remaining_encoded_bytes == 0 {
+                encoded_slots.insert(
+                    key,
+                    ResolvedImagePart::Placeholder(image_placeholder_text(blob_ref, media_type)),
+                );
+                continue;
+            }
             let max_raw_bytes = remaining_encoded_bytes / 4 * 3;
             match resolve_and_encode_image_ref_with_limit(
                 blob_ref,
@@ -197,16 +204,16 @@ impl RequestImagePlan {
                 max_raw_bytes,
                 None,
             ) {
-                Ok(encoded) => {
+                Ok(encoded) if encoded.base64_data().len() <= remaining_encoded_bytes => {
                     inline_images += 1;
-                    remaining_encoded_bytes =
-                        remaining_encoded_bytes.saturating_sub(encoded.base64_data().len());
+                    remaining_encoded_bytes -= encoded.base64_data().len();
                     encoded_slots.insert(
                         key,
                         ResolvedImagePart::Inline(encoded.to_google_inline_data_block()),
                     );
                 }
-                Err(
+                Ok(_)
+                | Err(
                     ImageEncodeError::MissingPayload { .. }
                     | ImageEncodeError::PayloadTooLarge { .. }
                     | ImageEncodeError::UnsupportedMediaType { .. }

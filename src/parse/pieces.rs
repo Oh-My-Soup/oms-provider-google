@@ -1,4 +1,4 @@
-//! Streamed part accumulation state and verbatim signed-segment helpers for Google Gemini
+//! Streamed part accumulation state and compact signed-segment helpers for Google Gemini
 //! response parsing.
 
 use oms_contracts::LogicalCallId;
@@ -24,19 +24,15 @@ pub(super) enum ThoughtOrigin {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TextPiece {
-    pub(super) text: String,
-    pub(super) thought_signature: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub(super) enum PartState {
     Thought {
-        pieces: Vec<TextPiece>,
+        text: String,
+        segments: Vec<GoogleSignedSegment>,
         origin: ThoughtOrigin,
     },
     Text {
-        pieces: Vec<TextPiece>,
+        text: String,
+        segments: Vec<GoogleSignedSegment>,
     },
     FunctionCall {
         logical_call_id: LogicalCallId,
@@ -48,48 +44,27 @@ pub(super) enum PartState {
     },
 }
 
-pub(super) fn push_text_piece(
-    pieces: &mut Vec<TextPiece>,
+pub(super) fn push_text_segment(
+    text: &mut String,
+    segments: &mut Vec<GoogleSignedSegment>,
     piece: &str,
-    thought_sig: Option<String>,
+    thought_signature: Option<String>,
 ) {
-    if piece.is_empty() && thought_sig.is_none() {
+    if piece.is_empty() && thought_signature.is_none() {
         return;
     }
-    if thought_sig.is_none() {
-        if let Some(last) = pieces
+    text.push_str(piece);
+    if thought_signature.is_none() {
+        if let Some(last) = segments
             .last_mut()
             .filter(|last| last.thought_signature.is_none())
         {
-            last.text.push_str(piece);
+            last.byte_len = last.byte_len.saturating_add(piece.len());
             return;
         }
     }
-    pieces.push(TextPiece {
-        text: piece.to_owned(),
-        thought_signature: thought_sig,
+    segments.push(GoogleSignedSegment {
+        byte_len: piece.len(),
+        thought_signature,
     });
-}
-
-pub(super) fn join_pieces(pieces: &[TextPiece]) -> String {
-    let total_len: usize = pieces.iter().map(|piece| piece.text.len()).sum();
-    let mut joined = String::with_capacity(total_len);
-    for piece in pieces {
-        joined.push_str(&piece.text);
-    }
-    joined
-}
-
-pub(super) fn pieces_to_segments(pieces: &[TextPiece]) -> Vec<GoogleSignedSegment> {
-    if pieces.len() <= 1 {
-        Vec::new()
-    } else {
-        pieces
-            .iter()
-            .map(|piece| GoogleSignedSegment {
-                text: piece.text.clone(),
-                thought_signature: piece.thought_signature.clone(),
-            })
-            .collect()
-    }
 }
